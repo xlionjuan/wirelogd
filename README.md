@@ -92,7 +92,8 @@ $ just verify   # full pipeline: CI checks plus module verification
 ```
 
 CI (`.github/workflows/ci.yml`) runs these same recipes on pushes to `main`
-and on pull requests; the E2E workflow is manual-only. See
+and on pull requests, except markdown-only changes, which the workflow
+skips via `paths-ignore: "**.md"`; the E2E workflow is manual-only. See
 `docs/agents/verification.md` for the full recipe list, the local and CI
 entry points, and the recipe-to-job mapping.
 

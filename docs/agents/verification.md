@@ -35,8 +35,9 @@
 
 CI calls the `just` recipes directly, so local and CI checks are the same
 commands and cannot drift apart. `ci.yml` runs on pushes to `main` and on
-pull requests; `e2e.yml` runs only on `workflow_dispatch` and is the
-separate entry point for privileged integration tests.
+pull requests, except markdown-only changes, which it skips via
+`paths-ignore: "**.md"`; `e2e.yml` runs only on `workflow_dispatch` and is
+the separate entry point for privileged integration tests.
 
 `format` is the mutating counterpart of `fmt-check` (run it locally, never
 in verification), and `clean` removes the built binary.
@@ -44,11 +45,15 @@ in verification), and `clean` removes the built binary.
 ## Security notes
 
 - `govulncheck` distinguishes reachable (symbol-level) findings from
-  package- and module-level ones. A reachable finding blocks a release until
-  it is addressed by a dependency or toolchain update; the classification
-  policy and the current scan record are in `docs/dependencies.md`.
-- `NLDEBUG` makes `github.com/mdlayher/netlink` print raw Netlink traffic to
-  stderr, and WireGuard device dumps include interface private keys and
-  peer preshared keys. Deployment verification must confirm the service
-  environment does not set `NLDEBUG`, and logs captured with it are
-  secret-bearing. See `docs/dependencies.md`.
+  package- and module-level ones. A reachable finding fails `just
+  vulncheck` and the CI `vulncheck` job until it is addressed by a
+  dependency or toolchain update and a rerun scan confirms the result;
+  the classification and disposition are recorded in
+  `docs/dependencies.md`, which sets no merge or release policy.
+- A non-empty `NLDEBUG` value turns on `github.com/mdlayher/netlink` debug
+  logging (default level 1; `level=0` suppresses it), which dumps raw
+  Netlink traffic, payload included, to stderr. WireGuard device dumps
+  can carry interface private keys and peer preshared keys, so logs
+  captured with `NLDEBUG` are secret-bearing. Deployment verification
+  must confirm the service environment does not set `NLDEBUG`. See
+  `docs/dependencies.md`.

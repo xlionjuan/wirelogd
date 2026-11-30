@@ -12,9 +12,12 @@ CI (`.github/workflows/ci.yml`) builds and tests with Go 1.27.4, the latest
 patch release of Go 1.27. Go supports each major release until there are two
 newer major releases (<https://go.dev/doc/devel/release>), so the 1.27.x and
 1.26.x series receive security fixes and the pinned 1.27.4 toolchain is
-security-supported. Keep the CI toolchain on the latest patch of the newest
-major release; updating it is a CI change, tracked separately from this
-baseline.
+security-supported. This baseline pins 1.27.4 rather than committing to
+chase the latest patch of the newest major release: the deferral rests on
+the security support above and on the `govulncheck` scan below, which
+found no reachable findings, and future toolchain updates are evaluated
+for security, compatibility, or maintenance reasons. Updating the CI
+toolchain is a CI change, tracked separately from this baseline.
 
 The `go 1.23.0` directive in `go.mod` is the minimum Go version required to
 build the module. It is a language-compatibility floor for the module, not
@@ -45,9 +48,14 @@ unit suites:
 
 - Linux kernel queries: `TestProjectDevices` ("only Linux kernel devices
   are projected, in device order") and `TestReadSnapshot` ("a recognized
-  query failure is returned as a distinguishable error").
+  query failure is returned as a distinguishable error"). Both run
+  against a `fakeQuerier` that supplies `wgtypes.Device` values, so they
+  pin the projection layer and the query-error passthrough, not the
+  kernel path itself.
 - Endpoint handling: "IPv6 endpoint round-trips through its string form"
-  and "missing endpoint is empty and distinguishable".
+  and "missing endpoint is empty and distinguishable". The round-trip
+  guarantee holds for endpoints without a zone; the link-local scope-ID
+  loss on the real Netlink path is documented in `snapshot.go`.
 - CIDR handling: "AllowedIPs keep complete CIDR prefixes for IPv4 and
   IPv6" and "peer without allowed networks keeps the nil list".
 - Nanosecond timestamps: "handshake timestamps differing only below one
@@ -59,13 +67,18 @@ unit suites:
 
 The multipart Netlink dump behavior is likewise unchanged: wgctrl-go still
 assembles whatever the kernel dump delivered, without a completeness check,
-so an interrupted dump that ends without a Netlink error remains
-indistinguishable from a complete one (see `queryPeerSnapshot` in
-`snapshot.go`); kernel-level verification of that path is tracked in #27.
+so a dump the kernel marks interrupted (`NLM_F_DUMP_INTR`) that ends
+without a Netlink error remains indistinguishable from a complete one (see
+`queryPeerSnapshot` in `snapshot.go`). The inconsistency is not limited to
+missing peers: a peer's AllowedIPs can arrive in later dump segments, so
+those can go missing too. Live-kernel verification of multipart and
+interrupted dumps is a candidate case for the kernel-level checks tracked
+in #27.
 
 Dependency updates are automated by Renovate (`.github/renovate.json`) and
-land as pull requests gated on CI, which runs a subset of the
-`just verify` gates: `lint`, `fmt-check`, `build`, `test` and `vulncheck`.
+land as pull requests that the maintainer verifies against CI, which runs
+a subset of the `just verify` gates: `lint`, `fmt-check`, `build`, `test`
+and `vulncheck`.
 
 ## govulncheck classification
 
@@ -73,39 +86,49 @@ land as pull requests gated on CI, which runs a subset of the
 the same command the CI `vulncheck` job runs. The scan distinguishes three
 levels, recorded here for the baseline (scanned 2026-12-01 with Go 1.27.4):
 
-- **Symbol level (reachable):** wirelogd code calls the vulnerable symbol.
-  A reachable finding blocks a release; it is addressed by a dependency or
-  toolchain update before the change merges, and the classification and
-  disposition are recorded here. At this baseline there are no reachable
-  findings: "Your code is affected by 0 vulnerabilities." Nothing to
-  address.
-- **Package level:** an imported package contains the vulnerable code but no
-  wirelogd call site reaches it. Also 0 findings at this baseline.
-- **Module level:** a required module contains the vulnerability, but the
-  affected package is not even imported. 39 findings at this baseline,
-  informational only: `golang.org/x/crypto` v0.35.0 (19), `golang.org/x/net`
-  v0.35.0 (19) and `golang.org/x/sys` v0.30.0 (1). These are transitive
-  modules pulled in through wgctrl-go. They are a maintenance signal,
-  cleared by routine Renovate-driven updates, not by emergency changes.
+- **Symbol level (reachable):** the vulnerable symbol is reachable from
+  the program's entry points through direct or transitive calls. A
+  reachable finding fails `just vulncheck` and the CI `vulncheck` job; it
+  is addressed by updating the dependency or the toolchain and rerunning
+  the scan to confirm the result, and the classification and disposition
+  are recorded here. At this baseline there are no reachable findings:
+  "Your code is affected by 0 vulnerabilities." Nothing to address.
+- **Package level:** the affected package is imported, but the scan finds
+  no reachable path from the entry points to the vulnerable symbol. Also
+  0 findings at this baseline.
+- **Module level:** a required module version contains the vulnerability,
+  but the affected package is not in the import graph of the current
+  build. 39 findings at this baseline, informational only:
+  `golang.org/x/crypto` v0.35.0 (19), `golang.org/x/net` v0.35.0 (19) and
+  `golang.org/x/sys` v0.30.0 (1). These are transitive modules pulled in
+  through wgctrl-go. They are a maintenance signal: this baseline leaves
+  them in place because the scan found no reachable findings, and future
+  updates are evaluated for security, compatibility, or maintenance
+  reasons and arrive as routine Renovate pull requests, not emergency
+  changes.
 
 A future scan should repeat this three-way classification and, for any
-reachable finding, state how it was addressed: the updated module or
-toolchain, or an explicit accepted-risk note.
+reachable finding, record the classification and disposition in this
+file: the dependency or toolchain update that removed it, confirmed by
+rerunning the scan. The record lives here; this file does not set a
+merge or release policy.
 
 ## NLDEBUG leaks keys through raw Netlink replies
 
 wgctrl-go's Linux path queries the kernel through
-`github.com/mdlayher/netlink`. That package turns on a debug mode when the
-`NLDEBUG` environment variable is set to any non-empty value (its
-`debug.go`): every Netlink message sent and received is printed to stderr at
-debug level 1.
+`github.com/mdlayher/netlink`. That package parses debug settings from a
+non-empty `NLDEBUG` environment variable (its `debug.go`): the default
+level is 1, `level=0` suppresses the messages, and a non-numeric `level`
+value panics. At the default level, the packet log dumps every Netlink
+message sent and received, payload included, to stderr.
 
-WireGuard device dumps are exactly the traffic that gets printed. The
-kernel's `WG_CMD_GET_DEVICE` replies include the interface private key
-(`WGDEVICE_A_PRIVATE_KEY`, when the interface has an identity) and every
-peer's preshared key (`WGPEER_A_PRESHARED_KEY`); see
-`drivers/net/wireguard/netlink.c` in the Linux kernel source. `NLDEBUG` set
-on a wirelogd process therefore writes live key material to its stderr.
+WireGuard device dumps are exactly that traffic. The kernel's
+`WG_CMD_GET_DEVICE` replies include the interface private key
+(`WGDEVICE_A_PRIVATE_KEY`) only when the interface has an identity, and
+the preshared key (`WGPEER_A_PRESHARED_KEY`) with each peer's data; see
+`drivers/net/wireguard/netlink.c` in the Linux kernel source. A wirelogd
+process running with `NLDEBUG` packet logging therefore writes live key
+material to its stderr when the dump carries configured keys.
 
 Consequences:
 
@@ -113,9 +136,11 @@ Consequences:
   logs are not destroyed afterwards. Logs produced with `NLDEBUG` are
   secret-bearing: keep them access-restricted and discard them; do not
   forward them to the journal or a log aggregation.
-- wirelogd itself never reads or logs those keys: the snapshot projection
-  has no field for interface private keys or peer preshared keys
-  (`TestProjectedKeys`). The reader stays on wgctrl-go's Netlink path; the
-  first release ships no custom Netlink decoder.
-- Deployment verification (#26, #27) must confirm the service environment
+- The snapshot projection and wirelogd's own log output contain no such
+  keys: the projected type has no field for interface private keys or
+  peer preshared keys (`TestProjectedKeys`). wgctrl-go's parser does
+  decode those attributes in-process on the Netlink path wirelogd keeps;
+  the first release ships no custom Netlink decoder, so the exposure is
+  the underlying netlink debug output described above.
+- Deployment verification (#26) must confirm the service environment
   does not set `NLDEBUG`.

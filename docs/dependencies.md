@@ -64,8 +64,8 @@ indistinguishable from a complete one (see `queryPeerSnapshot` in
 `snapshot.go`); kernel-level verification of that path is tracked in #27.
 
 Dependency updates are automated by Renovate (`.github/renovate.json`) and
-land as pull requests gated on CI, which runs the same `just` recipes as
-`just verify`, including `vulncheck`.
+land as pull requests gated on CI, which runs a subset of the
+`just verify` gates: `lint`, `fmt-check`, `build`, `test` and `vulncheck`.
 
 ## govulncheck classification
 

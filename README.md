@@ -97,5 +97,5 @@ and on pull requests; the E2E workflow is manual-only. See
 entry points, and the recipe-to-job mapping.
 
 The Go toolchain and dependency baseline, including the `govulncheck`
-classification and the `NLDEBUG` warning about secret-bearing debug logs, is
+classification and the `NLDEBUG` warning about secret-bearing debug logs, are
 recorded in `docs/dependencies.md`.

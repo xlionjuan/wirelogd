@@ -1,6 +1,9 @@
 package main
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // handshakeReason classifies why a handshake event was emitted.
 type handshakeReason string
@@ -31,6 +34,12 @@ const (
 	// stay at 2 or more: a single missing observation must never erase peer
 	// state.
 	defaultPruneAfter = 3
+
+	// defaultDedupRetention bounds the per-peer window of handshake
+	// timestamps already reported as events. Old entries are dropped once
+	// the window fills; a replay of a dropped entry is indistinguishable
+	// from a new handshake and is recorded again.
+	defaultDedupRetention = 64
 
 	// futureSkewTolerance is how far an observed handshake timestamp may lie
 	// ahead of the observation time before it counts as clearly future. The
@@ -72,22 +81,27 @@ type peerState struct {
 	// handshake is the last observed handshake timestamp; the zero value
 	// means no handshake has been observed yet.
 	handshake time.Time
-	// emitted holds every handshake timestamp already reported as an
-	// event. An observed timestamp in it is never re-recorded, no matter
-	// how many times the comparison baseline was rebased underneath it.
-	// It is lazily initialized and cleared when the kernel state resets.
-	emitted map[time.Time]struct{}
+	// emitted holds the most recently reported handshake timestamps in
+	// canonical UTC form. An observed timestamp in the window is never
+	// re-recorded, no matter how many times the comparison baseline was
+	// rebased underneath it. The window is bounded by the tracker's
+	// retention; a replay of a dropped entry is indistinguishable from a
+	// new handshake and is recorded again. It is cleared when the kernel
+	// state resets.
+	emitted []time.Time
 	// absences counts consecutive successful snapshots without this peer.
 	absences int
 }
 
-// markEmitted records h as reported so the same timestamp is never
-// re-recorded as an event later.
-func (st *peerState) markEmitted(h time.Time) {
-	if st.emitted == nil {
-		st.emitted = make(map[time.Time]struct{})
+// markEmitted records h as reported so the same instant is never
+// re-recorded as an event while it stays in the retention window. Keys
+// are stored in canonical UTC form so a different time-zone
+// representation of the same instant still deduplicates.
+func (t *handshakeTracker) markEmitted(st *peerState, h time.Time) {
+	if len(st.emitted) == t.dedupRetention {
+		st.emitted = st.emitted[1:]
 	}
-	st.emitted[h] = struct{}{}
+	st.emitted = append(st.emitted, h.UTC())
 }
 
 // handshakeEvent reports one handshake worth auditing.
@@ -129,6 +143,9 @@ type handshakeTracker struct {
 	// pruneAfter is the number of consecutive successful snapshots a peer
 	// may be absent from before its state is pruned. It must be at least 2.
 	pruneAfter int
+	// dedupRetention bounds how many emitted timestamps each peer keeps
+	// for duplicate suppression.
+	dedupRetention int
 	peers      map[peerKey]*peerState
 	// primed is false until the first successful snapshot established the
 	// baseline.
@@ -142,9 +159,10 @@ type handshakeTracker struct {
 // threshold and the default prune policy.
 func newHandshakeTracker(threshold time.Duration) *handshakeTracker {
 	return &handshakeTracker{
-		threshold:  threshold,
-		pruneAfter: defaultPruneAfter,
-		peers:      make(map[peerKey]*peerState),
+		threshold:      threshold,
+		pruneAfter:     defaultPruneAfter,
+		dedupRetention: defaultDedupRetention,
+		peers:          make(map[peerKey]*peerState),
 	}
 }
 
@@ -267,7 +285,7 @@ func (t *handshakeTracker) classify(key peerKey, obs peerObservation, st *peerSt
 		// Zero to valid, or a peer first seen with a valid timestamp: a
 		// first observation.
 		st.handshake = h
-		st.markEmitted(h)
+		t.markEmitted(st, h)
 		return newHandshakeEvent(reasonFirstObservedHandshake, key, obs, observedAt), nil
 	}
 
@@ -288,10 +306,10 @@ func (t *handshakeTracker) classify(key peerKey, obs peerObservation, st *peerSt
 		if gap > t.threshold {
 			// A handshake already reported once is never re-recorded,
 			// no matter how many times the baseline was rebased.
-			if _, dup := st.emitted[h]; dup {
+			if slices.Contains(st.emitted, h.UTC()) {
 				return nil, nil
 			}
-			st.markEmitted(h)
+			t.markEmitted(st, h)
 			return newHandshakeEvent(reasonAfterHandshakeGap, key, obs, observedAt), nil
 		}
 		// Suppressed: the gap is at most the threshold, equal included. The

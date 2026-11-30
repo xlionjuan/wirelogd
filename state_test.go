@@ -748,3 +748,75 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
 }
+
+func TestEmittedDedupRetention(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retention window drops the oldest emitted timestamps", func(t *testing.T) {
+		t.Parallel()
+		tr := newHandshakeTracker(testThreshold)
+		tr.dedupRetention = 2
+
+		t0 := testEpoch
+		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
+
+		// Fill the two-entry window.
+		first := t0.Add(600 * time.Second)
+		second := first.Add(600 * time.Second)
+		third := second.Add(600 * time.Second)
+		tr.processSnapshot(testSnapshot(first, testObservation(ifaceMain, keyA, first)))
+		tr.processSnapshot(testSnapshot(second, testObservation(ifaceMain, keyA, second)))
+		tr.processSnapshot(testSnapshot(third, testObservation(ifaceMain, keyA, third)))
+
+		// Back below the window, then replay the dropped first
+		// handshake: it is indistinguishable from a new one and is
+		// recorded again.
+		observedAt := third.Add(5 * time.Second)
+		_, diags := tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
+		if len(diags) != 1 {
+			t.Fatalf("expected one backwards diagnostic, got %d", len(diags))
+		}
+
+		at := first.Add(5 * time.Second)
+		events, diags := tr.processSnapshot(testSnapshot(at, testObservation(ifaceMain, keyA, first)))
+		assertDiagnosticsEqual(t, nil, diags)
+		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, first, at)}, events)
+
+		// The still-retained third handshake stays deduplicated.
+		at3 := third.Add(5 * time.Second)
+		events, diags = tr.processSnapshot(testSnapshot(at3, testObservation(ifaceMain, keyA, third)))
+		assertDiagnosticsEqual(t, nil, diags)
+		assertEventsEqual(t, nil, events)
+	})
+
+	t.Run("same instant in a different time zone is deduplicated", func(t *testing.T) {
+		t.Parallel()
+		tr := newHandshakeTracker(testThreshold)
+
+		t0 := testEpoch
+		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
+
+		far := t0.Add(600 * time.Second)
+		events, diags := tr.processSnapshot(testSnapshot(far, testObservation(ifaceMain, keyA, far)))
+		assertDiagnosticsEqual(t, nil, diags)
+		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, far, far)}, events)
+
+		observedAt := far.Add(5 * time.Second)
+		_, diags = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
+		if len(diags) != 1 {
+			t.Fatalf("expected one backwards diagnostic, got %d", len(diags))
+		}
+
+		// The same instant expressed in UTC+8 must not be recorded
+		// twice.
+		taipei := time.FixedZone("UTC+8", 8*60*60)
+		replay := far.In(taipei)
+		if !replay.Equal(far) {
+			t.Fatalf("test setup: replay %v must be the same instant as far %v", replay, far)
+		}
+
+		events, diags = tr.processSnapshot(testSnapshot(observedAt.Add(5*time.Second), testObservation(ifaceMain, keyA, replay)))
+		assertDiagnosticsEqual(t, nil, diags)
+		assertEventsEqual(t, nil, events)
+	})
+}

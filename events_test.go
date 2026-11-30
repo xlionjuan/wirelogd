@@ -1,0 +1,513 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Audit-event tests assert the actual serialized output through a real
+// JSON parser: no test inspects a struct instead of the bytes a
+// consumer sees. Key sets are asserted exactly, which also pins the
+// schema allowlist: nothing beyond the documented audit fields — in
+// particular no private keys, preshared keys or raw control responses
+// — can appear in a record.
+
+// decodeAuditLine parses one JSON Lines record and fails on invalid
+// JSON or trailing content after the object.
+func decodeAuditLine(t *testing.T, line string) map[string]any {
+	t.Helper()
+	dec := json.NewDecoder(strings.NewReader(line))
+	dec.UseNumber()
+	var record map[string]any
+	if err := dec.Decode(&record); err != nil {
+		t.Fatalf("parse audit line %q: %v", line, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		t.Fatalf("audit line %q has content after the JSON object", line)
+	}
+	return record
+}
+
+// assertRecordKeys asserts the exact set of keys in one record, the
+// documented schema of that record kind and nothing else.
+func assertRecordKeys(t *testing.T, record map[string]any, want ...string) {
+	t.Helper()
+	got := slices.Collect(maps.Keys(record))
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(want, got) {
+		t.Errorf("record keys = %v, want %v", got, want)
+	}
+}
+
+// assertUTCTimestamp checks that key holds the want instant as a UTC
+// RFC 3339 timestamp that parses back equal.
+func assertUTCTimestamp(t *testing.T, record map[string]any, key string, want time.Time) {
+	t.Helper()
+	raw, ok := record[key]
+	if !ok {
+		t.Fatalf("record has no %q key: %v", key, record)
+	}
+	s, ok := raw.(string)
+	if !ok {
+		t.Fatalf("%q = %#v, want an RFC 3339 string", key, raw)
+	}
+	got, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t.Fatalf("parse %q = %q: %v", key, s, err)
+	}
+	if !got.Equal(want) {
+		t.Errorf("%q = %q, want the instant %v", key, s, want)
+	}
+	if got.Location() != time.UTC {
+		t.Errorf("%q = %q, want a UTC timestamp", key, s)
+	}
+}
+
+// assertStringField checks that key holds exactly the want string.
+func assertStringField(t *testing.T, record map[string]any, key, want string) {
+	t.Helper()
+	if got := record[key]; got != want {
+		t.Errorf("%q = %#v, want %q", key, got, want)
+	}
+}
+
+// assertNumberField checks that key holds exactly the want number.
+func assertNumberField(t *testing.T, record map[string]any, key, want string) {
+	t.Helper()
+	got, ok := record[key].(json.Number)
+	if !ok || got != json.Number(want) {
+		t.Errorf("%q = %#v, want the number %s", key, record[key], want)
+	}
+}
+
+func TestHandshakeEventRecord(t *testing.T) {
+	t.Parallel()
+
+	// Nanosecond precision must survive the UTC round trip even when
+	// the state model carries a non-UTC zone.
+	taipei := time.FixedZone("UTC+8", 8*60*60)
+	handshakeAt := time.Date(2025, 1, 1, 8, 1, 30, 123456789, taipei)
+	observedAt := time.Date(2025, 1, 1, 8, 1, 35, 987654321, taipei)
+
+	for _, reason := range []handshakeReason{reasonFirstObservedHandshake, reasonAfterHandshakeGap} {
+		t.Run(string(reason), func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			audit := newEventWriter(&buf)
+			event := handshakeEvent{
+				Interface:   "wg0",
+				PublicKey:   "xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=",
+				Endpoint:    "[2001:db8::1]:51820",
+				AllowedIPs:  []string{"192.0.2.0/24", "2001:db8:10::/64"},
+				Reason:      reason,
+				HandshakeAt: handshakeAt,
+				ObservedAt:  observedAt,
+				// The gap flag is emitted; the omission of a false
+				// flag has its own test.
+				AfterObservationGap: true,
+			}
+
+			if err := audit.writeHandshakeEvent(event); err != nil {
+				t.Fatalf("write handshake event: %v", err)
+			}
+
+			line := buf.String()
+			if strings.Count(line, "\n") != 1 || !strings.HasSuffix(line, "\n") {
+				t.Fatalf("audit output %q is not one newline-terminated line", line)
+			}
+
+			record := decodeAuditLine(t, strings.TrimSuffix(line, "\n"))
+			assertRecordKeys(t, record,
+				"schema_version", "event", "reason", "interface", "peer_public_key",
+				"handshake_at", "observed_at", "endpoint_observed", "allowed_ips",
+				"after_observation_gap",
+			)
+			assertStringField(t, record, "event", eventPeerHandshakeObserved)
+			assertStringField(t, record, "reason", string(reason))
+			assertStringField(t, record, "interface", "wg0")
+			assertStringField(t, record, "peer_public_key", event.PublicKey)
+			assertNumberField(t, record, "schema_version", "1")
+
+			// Available nanoseconds are retained, in UTC form.
+			assertStringField(t, record, "handshake_at", "2025-01-01T00:01:30.123456789Z")
+			assertStringField(t, record, "observed_at", "2025-01-01T00:01:35.987654321Z")
+			assertUTCTimestamp(t, record, "handshake_at", handshakeAt)
+			assertUTCTimestamp(t, record, "observed_at", observedAt)
+
+			// The IPv6 endpoint and both CIDR families stay string
+			// values a consumer can compare.
+			assertStringField(t, record, "endpoint_observed", "[2001:db8::1]:51820")
+			ips, ok := record["allowed_ips"].([]any)
+			if !ok || len(ips) != 2 || ips[0] != "192.0.2.0/24" || ips[1] != "2001:db8:10::/64" {
+				t.Errorf("allowed_ips = %#v, want [192.0.2.0/24 2001:db8:10::/64]", record["allowed_ips"])
+			}
+			if got := record["after_observation_gap"]; got != true {
+				t.Errorf("after_observation_gap = %#v, want true", got)
+			}
+		})
+	}
+}
+
+func TestHandshakeEventRecordAbsences(t *testing.T) {
+	t.Parallel()
+
+	base := func() handshakeEvent {
+		return handshakeEvent{
+			Interface:   "wg0",
+			PublicKey:   "pubA",
+			Reason:      reasonFirstObservedHandshake,
+			HandshakeAt: time.Date(2025, 1, 1, 0, 1, 30, 0, time.UTC),
+			ObservedAt:  time.Date(2025, 1, 1, 0, 1, 35, 0, time.UTC),
+		}
+	}
+
+	tests := []struct {
+		name     string
+		event    handshakeEvent
+		wantKeys []string
+	}{
+		{
+			name:  "peer without endpoint, allowed networks or gap",
+			event: base(),
+			wantKeys: []string{
+				"schema_version", "event", "reason", "interface",
+				"peer_public_key", "handshake_at", "observed_at",
+			},
+		},
+		{
+			name:     "empty allowed networks stay omitted",
+			event:    func() handshakeEvent { e := base(); e.AllowedIPs = []string{}; return e }(),
+			wantKeys: []string{"schema_version", "event", "reason", "interface", "peer_public_key", "handshake_at", "observed_at"},
+		},
+		{
+			name: "endpoint and allowed networks without a gap flag",
+			event: func() handshakeEvent {
+				e := base()
+				e.Endpoint = "192.0.2.10:51820"
+				e.AllowedIPs = []string{"192.0.2.0/24"}
+				return e
+			}(),
+			wantKeys: []string{
+				"schema_version", "event", "reason", "interface", "peer_public_key",
+				"handshake_at", "observed_at", "endpoint_observed", "allowed_ips",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			audit := newEventWriter(&buf)
+			if err := audit.writeHandshakeEvent(tt.event); err != nil {
+				t.Fatalf("write handshake event: %v", err)
+			}
+
+			record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
+			assertRecordKeys(t, record, tt.wantKeys...)
+
+			// The exact key set already proves the absent optional keys
+			// carry no placeholder values; nothing more to check here.
+		})
+	}
+}
+
+func TestPeerHandshakeAnomalyRecord(t *testing.T) {
+	t.Parallel()
+
+	taipei := time.FixedZone("UTC+8", 8*60*60)
+	backwards := time.Date(2025, 1, 1, 8, 0, 0, 500000000, taipei) // 2025-01-01T00:00:00.5Z
+	baseline := time.Date(2025, 1, 1, 0, 5, 0, 0, time.UTC)
+	observedAt := time.Date(2025, 1, 1, 0, 6, 0, 0, time.UTC)
+
+	tests := []struct {
+		name          string
+		diagnostic    handshakeDiagnostic
+		wantKeys      []string
+		wantHandshake string // "" means the key is absent
+		wantBaseline  string // "" means the key is absent
+	}{
+		{
+			name: "backwards timestamp reports both timestamps",
+			diagnostic: handshakeDiagnostic{
+				Interface:  "wg0",
+				PublicKey:  "pubA",
+				Kind:       diagnosticBackwardsTimestamp,
+				Handshake:  backwards,
+				Baseline:   baseline,
+				ObservedAt: observedAt,
+			},
+			wantKeys: []string{
+				"schema_version", "event", "diagnostic", "interface",
+				"peer_public_key", "handshake_at", "baseline_at", "observed_at",
+			},
+			wantHandshake: "2025-01-01T00:00:00.5Z",
+			wantBaseline:  "2025-01-01T00:05:00Z",
+		},
+		{
+			name: "future timestamp without a prior baseline omits baseline_at",
+			diagnostic: handshakeDiagnostic{
+				Interface:  "wg0",
+				PublicKey:  "pubA",
+				Kind:       diagnosticFutureTimestamp,
+				Handshake:  time.Date(2025, 1, 1, 0, 7, 0, 250000000, time.UTC),
+				Baseline:   time.Time{},
+				ObservedAt: observedAt,
+			},
+			wantKeys: []string{
+				"schema_version", "event", "diagnostic", "interface",
+				"peer_public_key", "handshake_at", "observed_at",
+			},
+			wantHandshake: "2025-01-01T00:07:00.25Z",
+		},
+		{
+			name: "handshake reset reports the replaced baseline only",
+			diagnostic: handshakeDiagnostic{
+				Interface:  "wg0",
+				PublicKey:  "pubA",
+				Kind:       diagnosticHandshakeReset,
+				Handshake:  time.Time{},
+				Baseline:   baseline,
+				ObservedAt: observedAt,
+			},
+			wantKeys: []string{
+				"schema_version", "event", "diagnostic", "interface",
+				"peer_public_key", "baseline_at", "observed_at",
+			},
+			wantBaseline: "2025-01-01T00:05:00Z",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			audit := newEventWriter(&buf)
+			if err := audit.writePeerHandshakeAnomaly(tt.diagnostic); err != nil {
+				t.Fatalf("write peer handshake anomaly: %v", err)
+			}
+
+			record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
+			assertRecordKeys(t, record, tt.wantKeys...)
+			assertNumberField(t, record, "schema_version", "1")
+			assertStringField(t, record, "event", eventPeerHandshakeAnomaly)
+			assertStringField(t, record, "diagnostic", string(tt.diagnostic.Kind))
+			assertStringField(t, record, "interface", "wg0")
+			assertStringField(t, record, "peer_public_key", "pubA")
+
+			// An anomaly is distinguishable from a handshake event:
+			// it carries a diagnostic, never a reason.
+			if _, has := record["reason"]; has {
+				t.Errorf("anomaly record has a reason key: %v", record)
+			}
+			if tt.wantHandshake == "" {
+				if _, has := record["handshake_at"]; has {
+					t.Errorf("handshake_at = %#v, want the key absent", record["handshake_at"])
+				}
+			} else {
+				assertStringField(t, record, "handshake_at", tt.wantHandshake)
+			}
+			if tt.wantBaseline == "" {
+				if _, has := record["baseline_at"]; has {
+					t.Errorf("baseline_at = %#v, want the key absent", record["baseline_at"])
+				}
+			} else {
+				assertStringField(t, record, "baseline_at", tt.wantBaseline)
+			}
+			assertUTCTimestamp(t, record, "observed_at", observedAt)
+		})
+	}
+
+	// A zero timestamp must stay absent instead of serializing as the
+	// year-one zero timestamp.
+	t.Run("zero values never serialize as year one", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		audit := newEventWriter(&buf)
+		err := audit.writePeerHandshakeAnomaly(handshakeDiagnostic{
+			Interface:  "wg0",
+			PublicKey:  "pubA",
+			Kind:       diagnosticHandshakeReset,
+			Handshake:  time.Time{},
+			Baseline:   time.Time{},
+			ObservedAt: observedAt,
+		})
+		if err != nil {
+			t.Fatalf("write peer handshake anomaly: %v", err)
+		}
+		record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
+		assertRecordKeys(t, record, "schema_version", "event", "diagnostic", "interface", "peer_public_key", "observed_at")
+		if strings.Contains(buf.String(), "0001-01-01") {
+			t.Errorf("zero timestamp serialized as year one: %s", buf.String())
+		}
+	})
+}
+
+func TestObservationRecords(t *testing.T) {
+	t.Parallel()
+
+	t.Run("interrupted records the query failure", func(t *testing.T) {
+		t.Parallel()
+		taipei := time.FixedZone("UTC+8", 8*60*60)
+		at := time.Date(2025, 1, 1, 8, 2, 0, 0, taipei)
+		queryErr := errors.New("query WireGuard devices: permission denied")
+
+		var buf bytes.Buffer
+		audit := newEventWriter(&buf)
+		if err := audit.writeObservationInterrupted(at, queryErr); err != nil {
+			t.Fatalf("write observation interrupted: %v", err)
+		}
+
+		record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
+		assertRecordKeys(t, record, "schema_version", "event", "observed_at", "error")
+		assertNumberField(t, record, "schema_version", "1")
+		assertStringField(t, record, "event", eventObservationInterrupted)
+		assertStringField(t, record, "observed_at", "2025-01-01T00:02:00Z")
+		assertUTCTimestamp(t, record, "observed_at", at)
+		assertStringField(t, record, "error", queryErr.Error())
+
+		// Daemon-level records carry no peer fields, so they cannot be
+		// mistaken for handshake events or anomalies.
+		for _, key := range []string{"interface", "peer_public_key", "reason", "diagnostic"} {
+			if _, has := record[key]; has {
+				t.Errorf("interruption record has peer key %q: %v", key, record)
+			}
+		}
+	})
+
+	t.Run("resumed records the recovery snapshot", func(t *testing.T) {
+		t.Parallel()
+		at := time.Date(2025, 1, 1, 0, 3, 0, 0, time.UTC)
+
+		var buf bytes.Buffer
+		audit := newEventWriter(&buf)
+		if err := audit.writeObservationResumed(at); err != nil {
+			t.Fatalf("write observation resumed: %v", err)
+		}
+
+		record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
+		assertRecordKeys(t, record, "schema_version", "event", "observed_at")
+		assertNumberField(t, record, "schema_version", "1")
+		assertStringField(t, record, "event", eventObservationResumed)
+		assertStringField(t, record, "observed_at", "2025-01-01T00:03:00Z")
+		assertUTCTimestamp(t, record, "observed_at", at)
+	})
+}
+
+func TestEventWriterLines(t *testing.T) {
+	t.Parallel()
+
+	// A mixed stream stays JSON Lines: every line is one JSON object,
+	// in the order the writer was called, with nothing in between.
+	var buf bytes.Buffer
+	audit := newEventWriter(&buf)
+
+	handshake := handshakeEvent{
+		Interface:   "wg0",
+		PublicKey:   "pubA",
+		Endpoint:    "[2001:db8::1]:51820",
+		AllowedIPs:  []string{"2001:db8:10::/64"},
+		Reason:      reasonAfterHandshakeGap,
+		HandshakeAt: time.Date(2025, 1, 1, 0, 1, 30, 123456789, time.UTC),
+		ObservedAt:  time.Date(2025, 1, 1, 0, 1, 35, 0, time.UTC),
+	}
+	anomaly := handshakeDiagnostic{
+		Interface:  "wg0",
+		PublicKey:  "pubA",
+		Kind:       diagnosticBackwardsTimestamp,
+		Handshake:  time.Date(2025, 1, 1, 0, 0, 0, 500000000, time.UTC),
+		Baseline:   time.Date(2025, 1, 1, 0, 5, 0, 0, time.UTC),
+		ObservedAt: time.Date(2025, 1, 1, 0, 6, 0, 0, time.UTC),
+	}
+
+	writes := []struct {
+		event string
+		call  func() error
+	}{
+		{eventObservationResumed, func() error { return audit.writeObservationResumed(anomaly.ObservedAt) }},
+		{eventPeerHandshakeAnomaly, func() error { return audit.writePeerHandshakeAnomaly(anomaly) }},
+		{eventPeerHandshakeObserved, func() error { return audit.writeHandshakeEvent(handshake) }},
+		{eventObservationInterrupted, func() error {
+			return audit.writeObservationInterrupted(anomaly.ObservedAt, errors.New("query failed"))
+		}},
+	}
+	for _, w := range writes {
+		if err := w.call(); err != nil {
+			t.Fatalf("write %s: %v", w.event, err)
+		}
+	}
+
+	out := buf.String()
+	if !strings.HasSuffix(out, "\n") {
+		t.Fatalf("stream does not end with a newline: %q", out)
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != len(writes) {
+		t.Fatalf("got %d lines, want %d: %q", len(lines), len(writes), out)
+	}
+	for i, line := range lines {
+		record := decodeAuditLine(t, line)
+		assertStringField(t, record, "event", writes[i].event)
+	}
+}
+
+func TestEventWriterWriteFailure(t *testing.T) {
+	t.Parallel()
+
+	// A failed write must be observable by the caller: every write
+	// method returns the error instead of swallowing it.
+	writeErr := errors.New("broken pipe")
+	audit := newEventWriter(errWriter{err: writeErr})
+
+	at := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	calls := []struct {
+		event string
+		call  func() error
+	}{
+		{eventPeerHandshakeObserved, func() error {
+			return audit.writeHandshakeEvent(handshakeEvent{
+				Interface:   "wg0",
+				PublicKey:   "pubA",
+				Reason:      reasonFirstObservedHandshake,
+				HandshakeAt: at,
+				ObservedAt:  at,
+			})
+		}},
+		{eventPeerHandshakeAnomaly, func() error {
+			return audit.writePeerHandshakeAnomaly(handshakeDiagnostic{
+				Interface: "wg0", PublicKey: "pubA",
+				Kind: diagnosticHandshakeReset, ObservedAt: at,
+			})
+		}},
+		{eventObservationInterrupted, func() error {
+			return audit.writeObservationInterrupted(at, errors.New("query failed"))
+		}},
+		{eventObservationResumed, func() error { return audit.writeObservationResumed(at) }},
+	}
+	for _, c := range calls {
+		t.Run(c.event, func(t *testing.T) {
+			t.Parallel()
+			if err := c.call(); !errors.Is(err, writeErr) {
+				t.Errorf("write %s returned %v, want an error wrapping %v", c.event, err, writeErr)
+			}
+		})
+	}
+}
+
+// errWriter fails every write with err, standing in for a closed or
+// blocked destination.
+type errWriter struct {
+	err error
+}
+
+func (w errWriter) Write(p []byte) (int, error) {
+	return 0, w.err
+}

@@ -351,6 +351,34 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
 
+	t.Run("backwards rebase does not re-record an emitted handshake", func(t *testing.T) {
+		t.Parallel()
+		tr := newHandshakeTracker(testThreshold)
+
+		t0 := testEpoch
+		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
+
+		// A 600-second gap qualifies once.
+		far := t0.Add(600 * time.Second)
+		events, diags := tr.processSnapshot(testSnapshot(far, testObservation(ifaceMain, keyA, far)))
+		assertDiagnosticsEqual(t, nil, diags)
+		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, far, far)}, events)
+
+		// A backwards timestamp rebases the comparison baseline...
+		observedAt := far.Add(5 * time.Second)
+		events, diags = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
+		assertEventsEqual(t, nil, events)
+		assertDiagnosticsEqual(t, []handshakeDiagnostic{
+			expectedDiagnostic(ifaceMain, keyA, diagnosticBackwardsTimestamp, t0, far, observedAt),
+		}, diags)
+
+		// ...but the same already-emitted handshake must not be
+		// recorded a second time.
+		events, diags = tr.processSnapshot(testSnapshot(observedAt.Add(5*time.Second), testObservation(ifaceMain, keyA, far)))
+		assertDiagnosticsEqual(t, nil, diags)
+		assertEventsEqual(t, nil, events)
+	})
+
 	t.Run("clearly future timestamp is reported and rebaselines", func(t *testing.T) {
 		t.Parallel()
 		tr := newHandshakeTracker(testThreshold)

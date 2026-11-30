@@ -72,6 +72,10 @@ type peerState struct {
 	// handshake is the last observed handshake timestamp; the zero value
 	// means no handshake has been observed yet.
 	handshake time.Time
+	// lastEvent is the handshake timestamp of the most recent event emitted
+	// for this peer. An observed timestamp equal to it is never re-recorded,
+	// even after an anomaly rebased the comparison baseline underneath it.
+	lastEvent time.Time
 	// absences counts consecutive successful snapshots without this peer.
 	absences int
 }
@@ -244,6 +248,8 @@ func (t *handshakeTracker) classify(key peerKey, obs peerObservation, st *peerSt
 		// first observation again.
 		diag := newDiagnostic(diagnosticHandshakeReset, key, time.Time{}, st.handshake, observedAt)
 		st.handshake = h
+		// Kernel state restarted; the dedup record restarts with it.
+		st.lastEvent = time.Time{}
 		return nil, diag
 	}
 
@@ -251,6 +257,7 @@ func (t *handshakeTracker) classify(key peerKey, obs peerObservation, st *peerSt
 		// Zero to valid, or a peer first seen with a valid timestamp: a
 		// first observation.
 		st.handshake = h
+		st.lastEvent = h
 		return newHandshakeEvent(reasonFirstObservedHandshake, key, obs, observedAt), nil
 	}
 
@@ -269,6 +276,12 @@ func (t *handshakeTracker) classify(key peerKey, obs peerObservation, st *peerSt
 		gap := h.Sub(st.handshake)
 		st.handshake = h
 		if gap > t.threshold {
+			// An already-emitted handshake is never re-recorded, even
+			// after an anomaly rebased the baseline underneath it.
+			if h.Equal(st.lastEvent) {
+				return nil, nil
+			}
+			st.lastEvent = h
 			return newHandshakeEvent(reasonAfterHandshakeGap, key, obs, observedAt), nil
 		}
 		// Suppressed: the gap is at most the threshold, equal included. The

@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -833,4 +835,84 @@ func TestEventWriterZeroByteFailureLeavesNoBlankLine(t *testing.T) {
 	record := decodeAuditLine(t, lines[0])
 	assertStringField(t, record, "event", eventObservationResumed)
 	assertUTCTimestamp(t, record, "observed_at", at2)
+}
+
+// blockingLogHandler stalls the first record it handles, standing in
+// for a general-log destination that blocks — a full FIFO, say — so
+// the query-failure path can be tested against a stalled log write.
+type blockingLogHandler struct {
+	entered chan struct{} // closed when Handle starts
+	release chan struct{} // closed by the test to let Handle return
+	entry   time.Time     // when Handle started
+}
+
+func (h *blockingLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *blockingLogHandler) Handle(_ context.Context, _ slog.Record) error {
+	h.entry = time.Now()
+	close(h.entered)
+	<-h.release
+	return nil
+}
+
+func (h *blockingLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *blockingLogHandler) WithGroup(string) slog.Handler { return h }
+
+// TestQueryFailureSamplesObservedAtBeforeGeneralLog pins the
+// interrupted record's observed_at to the moment the query failed:
+// the field is defined as when the failure was observed
+// (docs/audit-events.md), so a stalled general log write must not
+// delay the timestamp — the record carries the failure's moment, not
+// the moment the log write completed.
+func TestQueryFailureSamplesObservedAtBeforeGeneralLog(t *testing.T) {
+	// No t.Parallel(): the default logger is global state.
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	handler := &blockingLogHandler{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	slog.SetDefault(slog.New(handler))
+
+	var buf bytes.Buffer
+	audit := newEventWriter(&buf)
+	handshakes := newHandshakeTracker(300 * time.Second)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reportQueryFailure(handshakes, audit)
+	}()
+
+	select {
+	case <-handler.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the query-failure log write never started")
+	}
+	// Keep the log stalled long enough that a timestamp sampled after
+	// the log write would be measurably later than one sampled at the
+	// failure itself.
+	time.Sleep(200 * time.Millisecond)
+	close(handler.release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reportQueryFailure never finished after the log write was released")
+	}
+
+	record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
+	assertStringField(t, record, "event", eventObservationInterrupted)
+	raw, ok := record["observed_at"].(string)
+	if !ok {
+		t.Fatalf("observed_at = %#v, want an RFC 3339 string", record["observed_at"])
+	}
+	observedAt, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		t.Fatalf("parse observed_at %q: %v", raw, err)
+	}
+	if d := observedAt.Sub(handler.entry); d >= 100*time.Millisecond {
+		t.Errorf("observed_at = %v, about %v after the log write began at %v; the timestamp must be sampled when the query failed, before the general log write", observedAt, d.Round(time.Millisecond), handler.entry)
+	}
 }

@@ -185,17 +185,7 @@ func main() {
 	for {
 		snapshot, err := queryPeerSnapshot()
 		if err != nil {
-			// A failed query is reported as such and never feeds the
-			// state model an empty snapshot masquerading as a valid
-			// one. Peer state is retained and the interruption is
-			// recorded as an audit diagnostic; retry handling is #24.
-			// The error is classified, never serialized: a wgctrl
-			// error chain can quote a raw control response verbatim,
-			// and deployments forward and index the general log too,
-			// so no output may carry the error text.
-			slog.Error("WireGuard query failed", slog.String("error", auditErrorQueryFailed))
-			handshakes.noteQueryFailure()
-			reportAuditWrite(os.Stderr, eventObservationInterrupted, audit.writeObservationInterrupted(time.Now()))
+			reportQueryFailure(handshakes, audit)
 		} else {
 			// The debug dump of the whole snapshot is only marshaled
 			// when debug logging is enabled; it carries no key
@@ -228,6 +218,27 @@ func main() {
 		// wait
 		time.Sleep(time.Duration(config.Refresh) * time.Second)
 	}
+}
+
+// reportQueryFailure reports one failed WireGuard query on every
+// output channel. It must be called as soon as the query returns its
+// error, with nothing in between: observed_at is defined as when the
+// failure was observed (docs/audit-events.md), so the moment is
+// sampled first — before the general log write, which a stalled log
+// destination could otherwise bake into the record's timestamp.
+//
+// The failed query is reported as such and never feeds the state
+// model an empty snapshot masquerading as a valid one: peer state is
+// retained, the tracker notes the observation gap, and retry handling
+// is #24. The failure is classified, never serialized: a wgctrl
+// error chain can quote a raw control response verbatim, and
+// deployments forward and index the general log too, so no output
+// may carry the error text.
+func reportQueryFailure(handshakes *handshakeTracker, audit *eventWriter) {
+	observedAt := time.Now()
+	slog.Error("WireGuard query failed", slog.String("error", auditErrorQueryFailed))
+	handshakes.noteQueryFailure()
+	reportAuditWrite(os.Stderr, eventObservationInterrupted, audit.writeObservationInterrupted(observedAt))
 }
 
 // reportAuditWrite surfaces one failed audit write as a single

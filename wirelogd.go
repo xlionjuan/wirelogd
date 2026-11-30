@@ -187,7 +187,11 @@ func main() {
 			// state model an empty snapshot masquerading as a valid
 			// one. Peer state is retained and the interruption is
 			// recorded as an audit diagnostic; retry handling is #24.
-			slog.Error("WireGuard query failed", slog.Any("error", err))
+			// The error is classified, never serialized: a wgctrl
+			// error chain can quote a raw control response verbatim,
+			// and deployments forward and index the general log too,
+			// so no output may carry the error text.
+			slog.Error("WireGuard query failed", slog.String("error", auditErrorQueryFailed))
 			handshakes.noteQueryFailure()
 			reportAuditWrite(eventObservationInterrupted, audit.writeObservationInterrupted(time.Now(), err))
 		} else {

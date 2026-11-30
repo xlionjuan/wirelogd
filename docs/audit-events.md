@@ -68,7 +68,7 @@ failed poll attempt.
 | `schema_version` | Schema version, currently `1`. |
 | `event` | `observation_interrupted`. |
 | `observed_at` | When the failure was observed. |
-| `error` | The wrapped query error; it carries no key material. |
+| `error` | The fixed classification `query_failed`, never the error text: a wgctrl error chain can quote a raw control response verbatim, and those are excluded from every output. |
 
 ### `observation_resumed`
 
@@ -91,6 +91,13 @@ has no fields for them, so no code path can serialize them. The debug
 dump of the full peer snapshot is marshaled only when debug logging is
 enabled (`-debug`), and it carries only the interface name, public
 key, endpoint, allowed CIDRs and handshake timestamp.
+
+Failed queries get the same exclusion at their boundary: the
+`observation_interrupted` record and the general log's
+`WireGuard query failed` line both carry the fixed classification
+`query_failed`, never the error text — the error text never appears
+in any output. Wirelogd therefore does not record why a query failed;
+diagnose the query with `wg` itself.
 
 A record that cannot be written — for example when stdout is closed or
 blocked — is reported on the general log as one error line naming the

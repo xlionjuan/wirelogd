@@ -86,12 +86,21 @@ type peerHandshakeAnomalyRecord struct {
 	ObservedAt time.Time  `json:"observed_at"`
 }
 
+// auditErrorQueryFailed is the fixed `error` value of every
+// observation_interrupted record and of the general log's query
+// failure line: a stable classification that never carries error
+// text (see observationInterruptedRecord).
+const auditErrorQueryFailed = "query_failed"
+
 // observationInterruptedRecord reports one failed WireGuard query.
 type observationInterruptedRecord struct {
 	SchemaVersion int       `json:"schema_version"`
 	Event         string    `json:"event"`
 	ObservedAt    time.Time `json:"observed_at"`
-	// Error is the wrapped query error; it carries no key material.
+	// Error is a fixed failure classification, never the error text:
+	// a wgctrl error chain can quote a raw control response verbatim,
+	// and those are excluded from every output. The record says
+	// query_failed instead.
 	Error string `json:"error"`
 }
 
@@ -132,13 +141,15 @@ func newPeerHandshakeAnomalyRecord(d handshakeDiagnostic) peerHandshakeAnomalyRe
 }
 
 // newObservationInterruptedRecord stamps the moment the failure was
-// observed. err is the failed query's error and must be non-nil.
+// observed. err is the failed query's error and must be non-nil; it is
+// deliberately not serialized — its text can quote a raw control
+// response — so the record classifies the failure instead.
 func newObservationInterruptedRecord(at time.Time, err error) observationInterruptedRecord {
 	return observationInterruptedRecord{
 		SchemaVersion: eventSchemaVersion,
 		Event:         eventObservationInterrupted,
 		ObservedAt:    at.UTC(),
-		Error:         err.Error(),
+		Error:         auditErrorQueryFailed,
 	}
 }
 

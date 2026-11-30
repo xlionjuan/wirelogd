@@ -127,6 +127,10 @@ func TestProjectDevices(t *testing.T) {
 				{IP: net.ParseIP("192.0.2.0"), Mask: net.CIDRMask(24, 32)},
 				{IP: net.ParseIP("2001:db8::"), Mask: net.CIDRMask(64, 128)},
 				{IP: net.ParseIP("::"), Mask: net.CIDRMask(0, 128)},
+				// An IPv4-mapped IPv6 range is a distinct kernel-side
+				// AllowedIPs entry from its IPv4 lookalike and must not
+				// collapse into one.
+				{IP: net.ParseIP("::ffff:192.0.2.0").To16(), Mask: net.CIDRMask(120, 128)},
 			},
 		})
 
@@ -134,12 +138,9 @@ func TestProjectDevices(t *testing.T) {
 		if len(got.Peers) != 1 {
 			t.Fatalf("expected one peer, got %d", len(got.Peers))
 		}
-		want := []string{"0.0.0.0/0", "192.0.2.0/24", "2001:db8::/64", "::/0"}
+		want := []string{"0.0.0.0/0", "192.0.2.0/24", "2001:db8::/64", "::/0", "::ffff:192.0.2.0/120"}
 		if diff := cmp.Diff(want, got.Peers[0].AllowedIPs); diff != "" {
 			t.Errorf("allowed ips mismatch (-want +got):\n%s", diff)
-		}
-		if _, _, err := net.ParseCIDR(got.Peers[0].AllowedIPs[2]); err != nil {
-			t.Errorf("projected IPv6 CIDR does not parse: %v", err)
 		}
 	})
 
@@ -251,9 +252,11 @@ func TestProjectDevices(t *testing.T) {
 type fakeQuerier struct {
 	devices []*wgtypes.Device
 	err     error
+	polled  bool
 }
 
 func (q *fakeQuerier) Devices() ([]*wgtypes.Device, error) {
+	q.polled = true
 	return q.devices, q.err
 }
 
@@ -263,26 +266,17 @@ func TestReadSnapshot(t *testing.T) {
 	t.Run("a valid empty result is a successful empty snapshot", func(t *testing.T) {
 		t.Parallel()
 		observedAt := testEpoch.Add(5 * time.Second)
-		userspace := testDevice("wg1", wgtypes.Userspace, wgtypes.Peer{PublicKey: testKey(16)})
 
-		for _, tc := range []struct {
-			name    string
-			devices []*wgtypes.Device
-		}{
-			{"nil device list", nil},
-			{"empty device list", []*wgtypes.Device{}},
-			{"userspace devices only", []*wgtypes.Device{userspace}},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				got, err := readSnapshot(&fakeQuerier{devices: tc.devices}, observedAt)
-				if err != nil {
-					t.Fatalf("valid empty query reported an error: %v", err)
-				}
-				want := peerSnapshot{ObservedAt: observedAt, Peers: []peerObservation{}}
-				assertSnapshotEqual(t, want, got)
-			})
+		// The three empty-dump edge cases (nil list, empty list,
+		// userspace-only) are covered at the projection layer; here one
+		// successful empty response is enough to prove the read path
+		// keeps it distinguishable from an error.
+		got, err := readSnapshot(&fakeQuerier{}, func() time.Time { return observedAt })
+		if err != nil {
+			t.Fatalf("valid empty query reported an error: %v", err)
 		}
+		want := peerSnapshot{ObservedAt: observedAt, Peers: []peerObservation{}}
+		assertSnapshotEqual(t, want, got)
 	})
 
 	t.Run("a recognized query failure is returned as a distinguishable error", func(t *testing.T) {
@@ -290,7 +284,7 @@ func TestReadSnapshot(t *testing.T) {
 		observedAt := testEpoch.Add(5 * time.Second)
 		queryErr := errors.New("netlink receive: permission denied")
 
-		got, err := readSnapshot(&fakeQuerier{err: queryErr}, observedAt)
+		got, err := readSnapshot(&fakeQuerier{err: queryErr}, func() time.Time { return observedAt })
 		if err == nil {
 			t.Fatal("expected a query failure, got nil")
 		}
@@ -308,13 +302,46 @@ func TestReadSnapshot(t *testing.T) {
 		kernel := testDevice("wg0", wgtypes.LinuxKernel, wgtypes.Peer{PublicKey: testKey(17)})
 		userspace := testDevice("wg1", wgtypes.Userspace, wgtypes.Peer{PublicKey: testKey(18)})
 
-		got, err := readSnapshot(&fakeQuerier{devices: []*wgtypes.Device{kernel, userspace}}, observedAt)
+		got, err := readSnapshot(&fakeQuerier{devices: []*wgtypes.Device{kernel, userspace}}, func() time.Time { return observedAt })
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		want := peerSnapshot{
 			ObservedAt: observedAt,
 			Peers:      []peerObservation{{Interface: "wg0", PublicKey: testKey(17).String()}},
+		}
+		assertSnapshotEqual(t, want, got)
+	})
+
+	t.Run("the observation time is taken after the query completes", func(t *testing.T) {
+		t.Parallel()
+		// A slow dump: the peer's handshake completes 1.5s into a
+		// query that takes 2s. Stamping the snapshot with a
+		// pre-query clock reading would push the handshake into the
+		// future; the observation must postdate the dump.
+		handshake := testEpoch.Add(1500 * time.Millisecond)
+		dumpDone := testEpoch.Add(2 * time.Second)
+		device := testDevice("wg0", wgtypes.LinuxKernel, wgtypes.Peer{
+			PublicKey:         testKey(23),
+			LastHandshakeTime: handshake,
+		})
+		q := &fakeQuerier{devices: []*wgtypes.Device{device}}
+		got, err := readSnapshot(q, func() time.Time {
+			if !q.polled {
+				t.Fatal("the observation time must be taken after Devices() succeeded")
+			}
+			return dumpDone
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := peerSnapshot{
+			ObservedAt: dumpDone,
+			Peers: []peerObservation{{
+				Interface: "wg0",
+				PublicKey: testKey(23).String(),
+				Handshake: handshake,
+			}},
 		}
 		assertSnapshotEqual(t, want, got)
 	})

@@ -687,3 +687,151 @@ func TestFailedAuditWriteKeepsLaterRecordsFlowing(t *testing.T) {
 	record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
 	assertStringField(t, record, "event", eventObservationResumed)
 }
+
+// scriptedWriter takes one scriptedWrite per Write call, standing in
+// for a destination that takes part of a record, then refuses the
+// boundary patch, then recovers. Once the script runs out, writes
+// succeed in full.
+type scriptedWriter struct {
+	buf    bytes.Buffer
+	script []scriptedWrite
+}
+
+// scriptedWrite is one Write call's outcome: accept says how many
+// bytes of the call's buffer the write accepts (-1 all of them, -2
+// half of them) and err is the error it returns.
+type scriptedWrite struct {
+	accept int
+	err    error
+}
+
+func (w *scriptedWriter) Write(p []byte) (int, error) {
+	if len(w.script) == 0 {
+		return w.buf.Write(p)
+	}
+	entry := w.script[0]
+	w.script = w.script[1:]
+	n := entry.accept
+	switch {
+	case n == -1 || n > len(p):
+		n = len(p)
+	case n == -2:
+		n = len(p) / 2
+	}
+	if _, err := w.buf.Write(p[:n]); err != nil {
+		return 0, err
+	}
+	return n, entry.err
+}
+
+// TestEventWriterDegradedHoldsRecordsUntilBoundaryRestored pins the
+// line-boundary behavior when a failed write's newline patch fails
+// too: the writer must hold back later records instead of gluing them
+// onto the broken half line, report each held record as a failed
+// write, and resume with the next record on the fresh line a
+// successful boundary write creates — leaving the truncated prefix as
+// one standalone bad line a consumer can skip.
+func TestEventWriterDegradedHoldsRecordsUntilBoundaryRestored(t *testing.T) {
+	t.Parallel()
+
+	errPartial := errors.New("write /dev/stdout: file too large")
+	at1 := time.Date(2025, 1, 1, 0, 1, 0, 0, time.UTC)
+	at2 := time.Date(2025, 1, 1, 0, 2, 0, 0, time.UTC)
+	at3 := time.Date(2025, 1, 1, 0, 3, 0, 0, time.UTC)
+
+	// One scriptedWrite per Write call, in order: the first record's
+	// write accepts half and fails; its newline patch fails too; the
+	// held record's boundary write still fails; then a boundary write
+	// succeeds and so does the record after it.
+	w := &scriptedWriter{script: []scriptedWrite{
+		{accept: -2, err: errPartial},
+		{accept: 0, err: errPartial},
+		{accept: -2, err: errPartial},
+		{accept: -1, err: nil},
+		{accept: -1, err: nil},
+	}}
+	audit := newEventWriter(w)
+
+	if err := audit.writeObservationResumed(at1); !errors.Is(err, errPartial) {
+		t.Fatalf("first write returned %v, want an error wrapping %v", err, errPartial)
+	}
+	err2 := audit.writeObservationResumed(at2)
+	if !errors.Is(err2, errPartial) {
+		t.Fatalf("held write returned %v, want an error wrapping %v", err2, errPartial)
+	}
+	if err := audit.writeObservationResumed(at3); err != nil {
+		t.Fatalf("write after boundary recovery: %v", err)
+	}
+
+	out := w.buf.String()
+	if !strings.HasSuffix(out, "\n") {
+		t.Fatalf("stream does not end with a newline: %q", out)
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines, want 2 (the truncated prefix and the recovered record): %q", len(lines), out)
+	}
+
+	// The first line is exactly the bytes the failed write accepted
+	// of its record: one standalone bad line, carrying nothing of the
+	// record that was held back while the boundary was broken.
+	full1, err := json.Marshal(newObservationResumedRecord(at1))
+	if err != nil {
+		t.Fatalf("marshal the failed record: %v", err)
+	}
+	written1 := append(full1, '\n')
+	if want := string(written1[:len(written1)/2]); lines[0] != want {
+		t.Errorf("first line %q is not exactly the truncated prefix %q", lines[0], want)
+	}
+	if json.Valid([]byte(lines[0])) {
+		t.Errorf("first line %q is valid JSON, want the truncated prefix only", lines[0])
+	}
+
+	// The record written after recovery starts on the new line the
+	// boundary write created and parses on its own.
+	record := decodeAuditLine(t, lines[1])
+	assertStringField(t, record, "event", eventObservationResumed)
+	assertUTCTimestamp(t, record, "observed_at", at3)
+
+	// The record held back while the boundary was broken never
+	// reached the stream.
+	if strings.Contains(out, "2025-01-01T00:02:00Z") {
+		t.Errorf("stream carries the held record: %q", out)
+	}
+}
+
+// TestEventWriterZeroByteFailureLeavesNoBlankLine pins the boundary
+// rule for a write that accepted nothing: the stream keeps its line
+// boundary, so no recovery newline — and no blank line for a consumer
+// to trip on — is inserted before the next record.
+func TestEventWriterZeroByteFailureLeavesNoBlankLine(t *testing.T) {
+	t.Parallel()
+
+	errWrite := errors.New("write /dev/stdout: broken pipe")
+	at1 := time.Date(2025, 1, 1, 0, 1, 0, 0, time.UTC)
+	at2 := time.Date(2025, 1, 1, 0, 2, 0, 0, time.UTC)
+
+	// The first write accepts nothing and fails; the destination
+	// works again afterwards.
+	w := &scriptedWriter{script: []scriptedWrite{
+		{accept: 0, err: errWrite},
+		{accept: -1, err: nil},
+	}}
+	audit := newEventWriter(w)
+
+	if err := audit.writeObservationResumed(at1); !errors.Is(err, errWrite) {
+		t.Fatalf("first write returned %v, want an error wrapping %v", err, errWrite)
+	}
+	if err := audit.writeObservationResumed(at2); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+
+	out := w.buf.String()
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != 1 || lines[0] == "" {
+		t.Fatalf("got %d lines, want exactly the one successful record and no blank line: %q", len(lines), out)
+	}
+	record := decodeAuditLine(t, lines[0])
+	assertStringField(t, record, "event", eventObservationResumed)
+	assertUTCTimestamp(t, record, "observed_at", at2)
+}

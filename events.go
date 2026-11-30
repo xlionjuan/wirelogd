@@ -177,8 +177,21 @@ func utcOptional(t time.Time) *time.Time {
 // handler, so event records never gain log scaffolding and general log
 // lines never gain event fields. It never logs: a write failure is
 // returned so the caller owns reporting it once.
+//
+// The writer tracks the stream's line boundary by the bytes each
+// write actually accepts (docs/audit-events.md, Write failures): a
+// failed write may have taken part of a record, leaving an
+// unterminated prefix that a best-effort standalone newline patches
+// into one bad line a consumer can skip. When that patch fails too,
+// the writer is degraded: no record is sent — each attempt returns a
+// failure for the caller to report — until a boundary write succeeds
+// again, so a record is never glued onto a broken half line.
 type eventWriter struct {
 	w io.Writer
+	// degraded is set while the stream may hold an unterminated
+	// fragment and the last boundary patch failed: the boundary must
+	// be repaired before the next record can be delivered.
+	degraded bool
 }
 
 func newEventWriter(w io.Writer) *eventWriter {
@@ -204,18 +217,48 @@ func (ew *eventWriter) writeObservationResumed(at time.Time) error {
 // writeLine marshals one record and writes it with a single Write
 // call, so a successful line is never split or interleaved
 // mid-record. A failed write may still have accepted part of the
-// record: a best-effort newline then restores the line boundary, so
-// the residual prefix stays a standalone bad line a consumer can
-// skip and the next record starts on a new line.
+// record, and the line boundary is tracked by the bytes that write
+// accepted. A nonzero partial write leaves an unterminated prefix,
+// which a best-effort standalone newline patches into one bad line a
+// consumer can skip; a zero-byte failure leaves the stream untouched
+// and gets no patch — no blank line either. If a prefix needs
+// patching and the patch fails as well, the writer is degraded: it
+// holds back every record — each call returns an error for the
+// caller to report once — and retries one standalone newline first,
+// so once a boundary write succeeds, this call's record starts on
+// the fresh line that write created.
 func (ew *eventWriter) writeLine(record any) error {
 	line, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("marshal audit event: %w", err)
 	}
-	if _, err := ew.w.Write(append(line, '\n')); err != nil {
-		// Best effort only: this recovery write can fail the same
-		// way, and the error to report is still the original one.
-		_, _ = ew.w.Write([]byte{'\n'})
+	if ew.degraded {
+		// The stream may still hold an unterminated fragment from
+		// the failed write that degraded this writer. Only a write
+		// that succeeds here restores the boundary this record —
+		// the next complete one — needs to start on a line of its
+		// own; another failure keeps holding records back.
+		if _, err := ew.w.Write([]byte{'\n'}); err != nil {
+			return fmt.Errorf("write audit event: %w", err)
+		}
+		ew.degraded = false
+	}
+	n, err := ew.w.Write(append(line, '\n'))
+	if err != nil {
+		// The reported error is the record write's own; the
+		// boundary bookkeeping only decides what the stream looks
+		// like afterwards.
+		if n > 0 && n < len(line)+1 {
+			// A nonzero partial write left an unterminated prefix on
+			// the stream: patch it into one standalone bad line. If
+			// the patch fails too, hold back later records until a
+			// boundary write succeeds.
+			if _, err := ew.w.Write([]byte{'\n'}); err != nil {
+				ew.degraded = true
+			}
+		}
+		// A zero-byte failure wrote nothing: the stream keeps its
+		// boundary, so no patch — and no blank line — is needed.
 		return fmt.Errorf("write audit event: %w", err)
 	}
 	return nil

@@ -50,13 +50,19 @@ const (
 )
 
 // peerObservation is one peer as seen by a single successful snapshot.
+// The json tags shape the daemon's debug dump of a snapshot; they are not
+// the event schema (#23).
 type peerObservation struct {
-	Interface string
-	PublicKey string
-	Endpoint  string
+	Interface string `json:"interface"`
+	PublicKey string `json:"public_key"`
+	// Endpoint is the peer's endpoint at observation time in UDP address
+	// form, for example "192.0.2.10:51820" or "[2001:db8::1]:51820". The
+	// empty string means the peer has no endpoint.
+	Endpoint   string   `json:"endpoint"`
+	AllowedIPs []string `json:"allowed_ips"`
 	// Handshake is the peer's latest completed handshake at full precision.
 	// The zero value means the peer has not completed a handshake.
-	Handshake time.Time
+	Handshake time.Time `json:"handshake"`
 }
 
 // peerSnapshot is the outcome of one successful WireGuard query. It is a

@@ -7,6 +7,8 @@ activity. While there is traffic the handshake should be renewed every 2
 minutes, so routine rekeys are suppressed: only the first observation of a
 valid handshake and a handshake that follows a gap longer than the configured
 suppression threshold (default 300 seconds) are reported as audit events.
+The first snapshot after startup only establishes the baselines, so a handshake
+already present then is not reported as a first observation.
 
 Audit records are written to the daemon's standard output as JSON Lines, one
 JSON object per line (see docs/audit-events.md for the full schema).

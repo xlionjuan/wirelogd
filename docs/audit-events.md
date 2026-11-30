@@ -103,9 +103,19 @@ event, and the daemon keeps running.
 - `-log-destination stdout` (the default): general log lines share
   stdout with the audit records. With the default `-log-format json`
   every line on stdout is a JSON object; audit records are the ones
-  with an `event` key, general lines the ones with `level`.
+  with an `event` key, general lines the ones with `level`. General
+  lines never carry an `event` key — the failed-write report names
+  the record kind in a `record` field — so keying on `event` alone
+  cannot misclassify a general line.
 - `-log-destination syslog` or a file path: general log lines go there
   and stdout carries only audit records.
+- `-log-format text` turns the general log lines into non-JSON
+  text; audit records stay JSON Lines. Under the default
+  `-log-destination stdout` the shared stream then mixes text log
+  lines with audit JSON, and a consumer that parses every stdout
+  line as JSON will trip on the text lines. Audit consumers should
+  send the general log elsewhere with `-log-destination syslog` or
+  a file path and keep stdout purely audit records.
 - Retention, rotation, indexing and forwarding are owned by the
   deployment environment (journald, rsyslog or a log shipper).
   Wirelogd does not rotate, index or forward anything.
@@ -117,7 +127,7 @@ attribute held the peer data escaped inside a JSON string, with a
 `state` of `active` or `inactive`:
 
 ```json
-{"level":"info","peer":"{\"interface\":\"wg0\",\"public_key\":\"...\",\"endpoint\":\"...\",\"allowed_ips\":[...]}","state":"active","time":"2022-06-12T11:28:01+02:00"}
+{"level":"info","peer":"{\"interface\":\"wg0\",\"public_key\":\"...\",\"endpoint\":\"...\",\"allowed_ips\":[\"192.0.2.10\",\"2001:db8:10::2\"]}","state":"active","time":"2022-06-12T11:28:01+02:00"}
 ```
 
 The first release replaces that output (#23):
@@ -127,15 +137,22 @@ The first release replaces that output (#23):
   classification moved to `reason`. A peer observed for the first
   time reports `first_observed_handshake`, and a handshake that
   follows a gap longer than the suppression threshold reports
-  `after_handshake_gap`. Inactivity transitions are no longer
-  inferred; the last recorded `handshake_at` answers the same audit
-  question.
+  `after_handshake_gap`. The first snapshot after startup only
+  establishes the baselines, so a handshake already visible there
+  produces no record; routine rekeys within the threshold are
+  likewise suppressed without one. Inactivity transitions are no
+  longer inferred: the last recorded `handshake_at` is the last
+  handshake that met the audit conditions and was written, not the
+  peer's latest handshake.
 - Field mapping: `peer.interface` maps to `interface`;
   `peer.public_key` to `peer_public_key`; `peer.endpoint` to
   `endpoint_observed`; `peer.allowed_ips` to `allowed_ips` (an array of
-  complete CIDRs instead of bare addresses). The old log `time` splits
-  into `handshake_at` (the kernel timestamp) and `observed_at` (the
-  snapshot time).
+  complete CIDRs instead of bare addresses). The old log `time` is a
+  separate matter: it was the moment the log line was emitted, not a
+  kernel handshake time, and it has no exact counterpart.
+  `observed_at`, the snapshot time, is the closest equivalent;
+  `handshake_at` is new information — the kernel's handshake
+  timestamp, which the old output never carried.
 - Consumers that read peer activity from a `-log-destination syslog`
   or file destination must read stdout instead: audit records no
   longer follow `-log-destination`.

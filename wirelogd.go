@@ -195,7 +195,7 @@ func main() {
 			// so no output may carry the error text.
 			slog.Error("WireGuard query failed", slog.String("error", auditErrorQueryFailed))
 			handshakes.noteQueryFailure()
-			reportAuditWrite(os.Stderr, eventObservationInterrupted, audit.writeObservationInterrupted(time.Now(), err))
+			reportAuditWrite(os.Stderr, eventObservationInterrupted, audit.writeObservationInterrupted(time.Now()))
 		} else {
 			// The debug dump of the whole snapshot is only marshaled
 			// when debug logging is enabled; it carries no key

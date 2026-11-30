@@ -141,10 +141,10 @@ func newPeerHandshakeAnomalyRecord(d handshakeDiagnostic) peerHandshakeAnomalyRe
 }
 
 // newObservationInterruptedRecord stamps the moment the failure was
-// observed. err is the failed query's error and must be non-nil; it is
-// deliberately not serialized — its text can quote a raw control
-// response — so the record classifies the failure instead.
-func newObservationInterruptedRecord(at time.Time, err error) observationInterruptedRecord {
+// observed. The record never takes the query's error: it classifies
+// the failure instead — a wgctrl error chain can quote a raw control
+// response verbatim, and those are excluded from every output.
+func newObservationInterruptedRecord(at time.Time) observationInterruptedRecord {
 	return observationInterruptedRecord{
 		SchemaVersion: eventSchemaVersion,
 		Event:         eventObservationInterrupted,
@@ -206,8 +206,8 @@ func (ew *eventWriter) writePeerHandshakeAnomaly(d handshakeDiagnostic) error {
 	return ew.writeLine(newPeerHandshakeAnomalyRecord(d))
 }
 
-func (ew *eventWriter) writeObservationInterrupted(at time.Time, err error) error {
-	return ew.writeLine(newObservationInterruptedRecord(at, err))
+func (ew *eventWriter) writeObservationInterrupted(at time.Time) error {
+	return ew.writeLine(newObservationInterruptedRecord(at))
 }
 
 func (ew *eventWriter) writeObservationResumed(at time.Time) error {

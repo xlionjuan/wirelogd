@@ -362,7 +362,7 @@ func TestObservationRecords(t *testing.T) {
 
 		var buf bytes.Buffer
 		audit := newEventWriter(&buf)
-		if err := audit.writeObservationInterrupted(at, queryErr); err != nil {
+		if err := audit.writeObservationInterrupted(at); err != nil {
 			t.Fatalf("write observation interrupted: %v", err)
 		}
 
@@ -419,12 +419,11 @@ func TestObservationInterruptedErrorExcludesQueryErrorText(t *testing.T) {
 	t.Parallel()
 
 	const synthetic = "SYNTHETIC_CONTROL_LINE"
-	queryErr := errors.New(`wguser: invalid key=value pair: "SYNTHETIC_CONTROL_LINE"`)
 
 	var buf bytes.Buffer
 	audit := newEventWriter(&buf)
 	at := time.Date(2025, 1, 1, 0, 2, 0, 0, time.UTC)
-	if err := audit.writeObservationInterrupted(at, queryErr); err != nil {
+	if err := audit.writeObservationInterrupted(at); err != nil {
 		t.Fatalf("write observation interrupted: %v", err)
 	}
 
@@ -473,7 +472,7 @@ func TestEventWriterLines(t *testing.T) {
 		{eventPeerHandshakeAnomaly, func() error { return audit.writePeerHandshakeAnomaly(anomaly) }},
 		{eventPeerHandshakeObserved, func() error { return audit.writeHandshakeEvent(handshake) }},
 		{eventObservationInterrupted, func() error {
-			return audit.writeObservationInterrupted(anomaly.ObservedAt, errors.New("query failed"))
+			return audit.writeObservationInterrupted(anomaly.ObservedAt)
 		}},
 	}
 	for _, w := range writes {
@@ -525,7 +524,7 @@ func TestEventWriterWriteFailure(t *testing.T) {
 			})
 		}},
 		{eventObservationInterrupted, func() error {
-			return audit.writeObservationInterrupted(at, errors.New("query failed"))
+			return audit.writeObservationInterrupted(at)
 		}},
 		{eventObservationResumed, func() error { return audit.writeObservationResumed(at) }},
 	}
@@ -673,7 +672,7 @@ func TestFailedAuditWriteKeepsLaterRecordsFlowing(t *testing.T) {
 	// One iteration with a failing audit destination.
 	broken := newEventWriter(errWriter{err: errors.New("write /dev/stdout: broken pipe")})
 	at := time.Date(2025, 1, 1, 0, 2, 0, 0, time.UTC)
-	reportAuditWrite(&report, eventObservationInterrupted, broken.writeObservationInterrupted(at, errors.New("query failed")))
+	reportAuditWrite(&report, eventObservationInterrupted, broken.writeObservationInterrupted(at))
 
 	// A later iteration with a healthy destination.
 	var buf bytes.Buffer

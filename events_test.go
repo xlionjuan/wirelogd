@@ -8,8 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"os/signal"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -914,5 +916,38 @@ func TestQueryFailureSamplesObservedAtBeforeGeneralLog(t *testing.T) {
 	}
 	if d := observedAt.Sub(handler.entry); d >= 100*time.Millisecond {
 		t.Errorf("observed_at = %v, about %v after the log write began at %v; the timestamp must be sampled when the query failed, before the general log write", observedAt, d.Round(time.Millisecond), handler.entry)
+	}
+}
+
+// TestStopSignalsExcludeSIGPIPE pins the stop channel's isolation
+// from SIGPIPE: the kernel queues a SIGPIPE for every write that hits
+// EPIPE, and the stop channel has one slot, so a SIGPIPE delivered
+// there can crowd out the SIGTERM that stops the daemon. SIGPIPE is
+// ignored instead — it never enters the channel — while SIGTERM is
+// still delivered.
+func TestStopSignalsExcludeSIGPIPE(t *testing.T) {
+	// No t.Parallel(): signal handling is process-global state.
+	c := notifyStopSignals()
+	t.Cleanup(func() { signal.Stop(c) })
+
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGPIPE); err != nil {
+		t.Fatalf("send SIGPIPE: %v", err)
+	}
+	select {
+	case sig := <-c:
+		t.Fatalf("stop channel received %v; a queued SIGPIPE can crowd out the SIGTERM that stops the daemon", sig)
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case sig := <-c:
+		if sig != syscall.SIGTERM {
+			t.Fatalf("stop channel received %v, want SIGTERM", sig)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SIGTERM was not delivered to the stop channel")
 	}
 }

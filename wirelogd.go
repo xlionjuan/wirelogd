@@ -133,23 +133,12 @@ func main() {
 	logger := slog.New(logHandler)
 	slog.SetDefault(logger)
 
-	// Catch shutdown signals, and keep a broken output pipe from
-	// killing the daemon before the first log line is written: with
-	// SIGPIPE notified, a write to stdout or stderr that hits EPIPE
-	// returns the error to the writer instead of the Go runtime's
-	// default SIGPIPE death for writes to fd 1 and 2, so the failure
-	// reaches the reporting path like any write error.
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE)
+	// Catch shutdown signals; SIGPIPE is ignored so a broken output
+	// pipe never kills the daemon and never competes with the stop
+	// signals (notifyStopSignals).
+	c := notifyStopSignals()
 	go func() {
-		for sig := range c {
-			if sig == syscall.SIGPIPE {
-				// The failed write already returned EPIPE and was
-				// reported on stderr; the queued signal is only the
-				// kernel's duplicate notice of it, never a stop
-				// request.
-				continue
-			}
+		for range c {
 			slog.Info("stop wirelogd")
 			os.Exit(0)
 		}
@@ -220,6 +209,23 @@ func main() {
 	}
 }
 
+// notifyStopSignals installs the daemon's stop-signal handling and
+// returns the channel its stop signals arrive on: os.Interrupt and
+// SIGTERM, nothing else. SIGPIPE is ignored first, so a write to
+// stdout or stderr that hits EPIPE returns the error to the writer —
+// reported like any write error — instead of the Go runtime's
+// default SIGPIPE death for writes to fd 1 and 2. Ignoring SIGPIPE
+// before installing the stop notifications also keeps their one-slot
+// channel free of the kernel's duplicate EPIPE notices: with SIGPIPE
+// notified instead, a queued EPIPE notice could crowd out the SIGTERM
+// that stops the daemon.
+func notifyStopSignals() chan os.Signal {
+	signal.Ignore(syscall.SIGPIPE)
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+	return c
+}
+
 // reportQueryFailure reports one failed WireGuard query on every
 // output channel. It must be called as soon as the query returns its
 // error, with nothing in between: observed_at is defined as when the
@@ -249,9 +255,8 @@ func reportQueryFailure(handshakes *handshakeTracker, audit *eventWriter) {
 // handler write errors — a handler-based report could vanish
 // silently. Standard error is plain-text diagnostics, never audit
 // records. The report is best effort: if stderr is broken as well
-// the error is dropped — SIGPIPE is in the signal set, so this write
-// cannot kill the daemon either — and monitoring continues either
-// way.
+// the error is dropped — SIGPIPE is ignored, so this write cannot
+// kill the daemon either — and monitoring continues either way.
 func reportAuditWrite(w io.Writer, record string, err error) {
 	if err != nil {
 		// Best effort and deliberately unchecked: if stderr is

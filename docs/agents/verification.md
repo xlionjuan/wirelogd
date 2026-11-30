@@ -40,3 +40,15 @@ separate entry point for privileged integration tests.
 
 `format` is the mutating counterpart of `fmt-check` (run it locally, never
 in verification), and `clean` removes the built binary.
+
+## Security notes
+
+- `govulncheck` distinguishes reachable (symbol-level) findings from
+  package- and module-level ones. A reachable finding blocks a release until
+  it is addressed by a dependency or toolchain update; the classification
+  policy and the current scan record are in `docs/dependencies.md`.
+- `NLDEBUG` makes `github.com/mdlayher/netlink` print raw Netlink traffic to
+  stderr, and WireGuard device dumps include interface private keys and
+  peer preshared keys. Deployment verification must confirm the service
+  environment does not set `NLDEBUG`, and logs captured with it are
+  secret-bearing. See `docs/dependencies.md`.

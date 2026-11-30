@@ -95,3 +95,7 @@ CI (`.github/workflows/ci.yml`) runs these same recipes on pushes to `main`
 and on pull requests; the E2E workflow is manual-only. See
 `docs/agents/verification.md` for the full recipe list, the local and CI
 entry points, and the recipe-to-job mapping.
+
+The Go toolchain and dependency baseline, including the `govulncheck`
+classification and the `NLDEBUG` warning about secret-bearing debug logs, is
+recorded in `docs/dependencies.md`.

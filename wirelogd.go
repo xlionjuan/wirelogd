@@ -211,11 +211,12 @@ func main() {
 	}()
 
 	// init handshake state; the suppression threshold is the configured
-	// handshake timeout in seconds. Reject values whose conversion to
-	// nanoseconds would overflow int64 and silently negate the threshold.
+	// handshake timeout in seconds. Reject values whose nanosecond
+	// conversion would overflow int64 in either direction and silently
+	// flip the threshold.
 	const maxTimeoutSeconds = int64(^uint64(0)>>1) / int64(time.Second)
-	if config.Timeout > maxTimeoutSeconds {
-		slog.Error("handshake suppression threshold too large",
+	if config.Timeout > maxTimeoutSeconds || config.Timeout < -maxTimeoutSeconds {
+		slog.Error("handshake suppression threshold out of range",
 			slog.Int64("timeout_seconds", config.Timeout),
 			slog.Int64("max_seconds", maxTimeoutSeconds))
 		os.Exit(1)

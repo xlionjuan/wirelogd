@@ -72,12 +72,22 @@ type peerState struct {
 	// handshake is the last observed handshake timestamp; the zero value
 	// means no handshake has been observed yet.
 	handshake time.Time
-	// lastEvent is the handshake timestamp of the most recent event emitted
-	// for this peer. An observed timestamp equal to it is never re-recorded,
-	// even after an anomaly rebased the comparison baseline underneath it.
-	lastEvent time.Time
+	// emitted holds every handshake timestamp already reported as an
+	// event. An observed timestamp in it is never re-recorded, no matter
+	// how many times the comparison baseline was rebased underneath it.
+	// It is lazily initialized and cleared when the kernel state resets.
+	emitted map[time.Time]struct{}
 	// absences counts consecutive successful snapshots without this peer.
 	absences int
+}
+
+// markEmitted records h as reported so the same timestamp is never
+// re-recorded as an event later.
+func (st *peerState) markEmitted(h time.Time) {
+	if st.emitted == nil {
+		st.emitted = make(map[time.Time]struct{})
+	}
+	st.emitted[h] = struct{}{}
 }
 
 // handshakeEvent reports one handshake worth auditing.
@@ -249,7 +259,7 @@ func (t *handshakeTracker) classify(key peerKey, obs peerObservation, st *peerSt
 		diag := newDiagnostic(diagnosticHandshakeReset, key, time.Time{}, st.handshake, observedAt)
 		st.handshake = h
 		// Kernel state restarted; the dedup record restarts with it.
-		st.lastEvent = time.Time{}
+		st.emitted = nil
 		return nil, diag
 	}
 
@@ -257,7 +267,7 @@ func (t *handshakeTracker) classify(key peerKey, obs peerObservation, st *peerSt
 		// Zero to valid, or a peer first seen with a valid timestamp: a
 		// first observation.
 		st.handshake = h
-		st.lastEvent = h
+		st.markEmitted(h)
 		return newHandshakeEvent(reasonFirstObservedHandshake, key, obs, observedAt), nil
 	}
 
@@ -276,12 +286,12 @@ func (t *handshakeTracker) classify(key peerKey, obs peerObservation, st *peerSt
 		gap := h.Sub(st.handshake)
 		st.handshake = h
 		if gap > t.threshold {
-			// An already-emitted handshake is never re-recorded, even
-			// after an anomaly rebased the baseline underneath it.
-			if h.Equal(st.lastEvent) {
+			// A handshake already reported once is never re-recorded,
+			// no matter how many times the baseline was rebased.
+			if _, dup := st.emitted[h]; dup {
 				return nil, nil
 			}
-			st.lastEvent = h
+			st.markEmitted(h)
 			return newHandshakeEvent(reasonAfterHandshakeGap, key, obs, observedAt), nil
 		}
 		// Suppressed: the gap is at most the threshold, equal included. The

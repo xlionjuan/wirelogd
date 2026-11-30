@@ -63,7 +63,7 @@ func init() {
 	flag.StringVar(&configFromArgs.LogFormat, "log-format", "json", "logging format, could be \"json\" or \"text\"")
 	flag.BoolVar(&configFromArgs.Debug, "debug", false, "enable debug logging")
 	flag.IntVar(&configFromArgs.Refresh, "refresh", 0, "refresh interval in seconds")
-	flag.Int64Var(&configFromArgs.Timeout, "timeout", 0, "wireguard handshake timeout in seconds")
+	flag.Int64Var(&configFromArgs.Timeout, "timeout", 0, "handshake suppression threshold in seconds")
 	flag.BoolVar(&showVersion, "version", false, "show version")
 }
 

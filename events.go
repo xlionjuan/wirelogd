@@ -191,13 +191,20 @@ func (ew *eventWriter) writeObservationResumed(at time.Time) error {
 }
 
 // writeLine marshals one record and writes it with a single Write
-// call so a line is never split or interleaved mid-record.
+// call, so a successful line is never split or interleaved
+// mid-record. A failed write may still have accepted part of the
+// record: a best-effort newline then restores the line boundary, so
+// the residual prefix stays a standalone bad line a consumer can
+// skip and the next record starts on a new line.
 func (ew *eventWriter) writeLine(record any) error {
 	line, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("marshal audit event: %w", err)
 	}
 	if _, err := ew.w.Write(append(line, '\n')); err != nil {
+		// Best effort only: this recovery write can fail the same
+		// way, and the error to report is still the original one.
+		_, _ = ew.w.Write([]byte{'\n'})
 		return fmt.Errorf("write audit event: %w", err)
 	}
 	return nil

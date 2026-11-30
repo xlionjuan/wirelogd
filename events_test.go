@@ -502,6 +502,63 @@ func TestEventWriterWriteFailure(t *testing.T) {
 	}
 }
 
+func TestEventWriterShortWriteKeepsNextRecordOnItsOwnLine(t *testing.T) {
+	t.Parallel()
+
+	// A short write leaves part of the first record on the stream
+	// without its terminating newline. The recovery newline turns
+	// that prefix into one bad line a consumer can skip, so the
+	// next record still starts — and parses — on its own line.
+	var w shortWriteWriter
+	w.partial = true
+	audit := newEventWriter(&w)
+
+	first := handshakeEvent{
+		Interface:   "wg0",
+		PublicKey:   "pubA",
+		Reason:      reasonFirstObservedHandshake,
+		HandshakeAt: time.Date(2025, 1, 1, 0, 1, 30, 0, time.UTC),
+		ObservedAt:  time.Date(2025, 1, 1, 0, 1, 35, 0, time.UTC),
+	}
+	if err := audit.writeHandshakeEvent(first); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("write handshake event returned %v, want an error wrapping %v", err, io.ErrShortWrite)
+	}
+
+	resumedAt := time.Date(2025, 1, 1, 0, 3, 0, 0, time.UTC)
+	if err := audit.writeObservationResumed(resumedAt); err != nil {
+		t.Fatalf("write observation resumed: %v", err)
+	}
+
+	out := w.buf.String()
+	if !strings.HasSuffix(out, "\n") {
+		t.Fatalf("stream does not end with a newline: %q", out)
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines, want 2 (the truncated prefix and the resumed record): %q", len(lines), out)
+	}
+
+	// The record after the failure is a complete line of its own.
+	record := decodeAuditLine(t, lines[1])
+	assertStringField(t, record, "event", eventObservationResumed)
+
+	// The first line is the failed record's truncated prefix: not
+	// valid JSON, so a consumer skips one bad line and nothing else.
+	full, err := json.Marshal(newHandshakeEventRecord(first))
+	if err != nil {
+		t.Fatalf("marshal the failed record: %v", err)
+	}
+	if lines[0] == "" {
+		t.Fatalf("first line is empty, want the truncated record prefix: %q", out)
+	}
+	if !strings.HasPrefix(string(full), lines[0]) {
+		t.Errorf("first line %q is not a prefix of the failed record", lines[0])
+	}
+	if json.Valid([]byte(lines[0])) {
+		t.Errorf("first line %q is valid JSON, want the truncated prefix only", lines[0])
+	}
+}
+
 // errWriter fails every write with err, standing in for a closed or
 // blocked destination.
 type errWriter struct {
@@ -510,4 +567,25 @@ type errWriter struct {
 
 func (w errWriter) Write(p []byte) (int, error) {
 	return 0, w.err
+}
+
+// shortWriteWriter accepts only the first half of the write marked
+// partial and fails it with io.ErrShortWrite, standing in for a
+// destination that took part of a record before failing; every
+// later write succeeds in full.
+type shortWriteWriter struct {
+	buf     bytes.Buffer
+	partial bool
+}
+
+func (w *shortWriteWriter) Write(p []byte) (int, error) {
+	if w.partial {
+		w.partial = false
+		n := len(p) / 2
+		if _, err := w.buf.Write(p[:n]); err != nil {
+			return 0, err
+		}
+		return n, io.ErrShortWrite
+	}
+	return w.buf.Write(p)
 }

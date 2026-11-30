@@ -165,7 +165,7 @@ func main() {
 	handshakes := newHandshakeTracker(time.Duration(config.Timeout) * time.Second)
 
 	for {
-		snapshot, err := queryPeerSnapshot(time.Now())
+		snapshot, err := queryPeerSnapshot()
 		if err != nil {
 			// A failed query is reported as such and never feeds the
 			// state model an empty snapshot masquerading as a valid

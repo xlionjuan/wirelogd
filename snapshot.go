@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"time"
 
 	"golang.zx2c4.com/wireguard/wgctrl"
@@ -59,7 +60,10 @@ func projectDevices(devices []*wgtypes.Device, observedAt time.Time) peerSnapsho
 }
 
 // readSnapshot queries WireGuard through q and projects the response into
-// one snapshot value.
+// one snapshot value. The observation time is taken with now only after
+// Devices() has succeeded: a slow dump that completes after a peer's
+// handshake must not stamp the snapshot with a pre-handshake clock
+// reading, which would push valid timestamps into the future.
 //
 // A successful query that reports no Linux kernel devices at all is a
 // valid empty snapshot, never an error. Recognized failures are returned as
@@ -67,12 +71,12 @@ func projectDevices(devices []*wgtypes.Device, observedAt time.Time) peerSnapsho
 // so callers can tell a query failure from an empty result and report it
 // as such; an error never feeds the state model a masquerading empty
 // snapshot.
-func readSnapshot(q deviceQuerier, observedAt time.Time) (peerSnapshot, error) {
+func readSnapshot(q deviceQuerier, now func() time.Time) (peerSnapshot, error) {
 	devices, err := q.Devices()
 	if err != nil {
 		return peerSnapshot{}, fmt.Errorf("query WireGuard devices: %w", err)
 	}
-	return projectDevices(devices, observedAt), nil
+	return projectDevices(devices, now()), nil
 }
 
 // queryPeerSnapshot reads one snapshot with a fresh wgctrl client.
@@ -92,7 +96,7 @@ func readSnapshot(q deviceQuerier, observedAt time.Time) (peerSnapshot, error) {
 //     endpoint loses its zone: it cannot be attributed to its interface
 //     and does not round-trip as "%zone". Non-scoped endpoints are not
 //     affected.
-func queryPeerSnapshot(observedAt time.Time) (peerSnapshot, error) {
+func queryPeerSnapshot() (peerSnapshot, error) {
 	wg, err := wgctrl.New()
 	if err != nil {
 		return peerSnapshot{}, fmt.Errorf("create wgctrl client: %w", err)
@@ -101,7 +105,7 @@ func queryPeerSnapshot(observedAt time.Time) (peerSnapshot, error) {
 	// that was read successfully.
 	defer func() { _ = wg.Close() }()
 
-	return readSnapshot(wg, observedAt)
+	return readSnapshot(wg, time.Now)
 }
 
 // endpointString renders a peer endpoint in UDP address form; the empty
@@ -120,7 +124,12 @@ func endpointString(endpoint *net.UDPAddr) string {
 
 // cidrStrings renders allowed networks as complete CIDR strings, prefix
 // length included: "192.0.2.0/24" stays "192.0.2.0/24" instead of being
-// reduced to its address. A peer without allowed networks keeps the nil
+// reduced to its address. Rendering goes through netip, and the mask
+// length decides the family: a 32-bit mask renders the IPv4 form even
+// when net.IP carries the address as a 16-byte IPv4-mapped slice, while
+// a 128-bit mask keeps the IPv6 form so ::ffff:192.0.2.0/120 does not
+// collapse into the IPv4 192.0.2.0/24 — two different kernel-side
+// AllowedIPs entries. A peer without allowed networks keeps the nil
 // slice.
 func cidrStrings(nets []net.IPNet) []string {
 	if nets == nil {
@@ -128,6 +137,19 @@ func cidrStrings(nets []net.IPNet) []string {
 	}
 	out := make([]string, 0, len(nets))
 	for _, n := range nets {
+		ones, bits := n.Mask.Size()
+		switch bits {
+		case net.IPv4len * 8:
+			if addr, ok := netip.AddrFromSlice(n.IP.To4()); ok {
+				out = append(out, netip.PrefixFrom(addr, ones).String())
+				continue
+			}
+		case net.IPv6len * 8:
+			if addr, ok := netip.AddrFromSlice(n.IP.To16()); ok {
+				out = append(out, netip.PrefixFrom(addr, ones).String())
+				continue
+			}
+		}
 		out = append(out, n.String())
 	}
 	return out

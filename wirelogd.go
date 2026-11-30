@@ -4,8 +4,9 @@
 // UDP based so, there no concept of "connection state"), Wirelogd relies on
 // the latest handshake to audit peer activity. While there is traffic the
 // handshake should be renewed every 2 minutes, so routine rekeys are
-// suppressed: only a handshake that follows a gap longer than the configured
-// suppression threshold (default 300 seconds) is reported as an event.
+// suppressed: only the first observation of a valid handshake and a
+// handshake that follows a gap longer than the configured suppression
+// threshold (default 300 seconds) are reported as events.
 package main
 
 import (
@@ -210,7 +211,15 @@ func main() {
 	}()
 
 	// init handshake state; the suppression threshold is the configured
-	// handshake timeout in seconds
+	// handshake timeout in seconds. Reject values whose conversion to
+	// nanoseconds would overflow int64 and silently negate the threshold.
+	const maxTimeoutSeconds = int64(^uint64(0)>>1) / int64(time.Second)
+	if config.Timeout > maxTimeoutSeconds {
+		slog.Error("handshake suppression threshold too large",
+			slog.Int64("timeout_seconds", config.Timeout),
+			slog.Int64("max_seconds", maxTimeoutSeconds))
+		os.Exit(1)
+	}
 	handshakes := newHandshakeTracker(time.Duration(config.Timeout) * time.Second)
 
 	for {

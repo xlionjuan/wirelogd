@@ -63,8 +63,9 @@ mod-verify:
 mod-tidy:
     go mod tidy -diff
 
-# Full verification pipeline (completion gate; mirrors the CI jobs in order)
-verify: deps fmt-check vet lint mod-tidy build test vulncheck
+# Full verification pipeline (completion gate). mod-tidy runs before deps so
+# that dependency downloads cannot mask an untidy go.mod/go.sum.
+verify: mod-tidy deps fmt-check vet lint build test vulncheck
 
 # Remove build artifacts
 clean:

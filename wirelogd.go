@@ -193,7 +193,7 @@ func main() {
 			if logger.Enabled(context.TODO(), slog.LevelDebug) {
 				peersJSON, marshalErr := json.Marshal(snapshot.Peers)
 				if marshalErr != nil {
-					slog.Error("marshal peer snapshot for debug output", slog.Any("error", marshalErr))
+					slog.Warn("marshal peer snapshot for debug output", slog.Any("error", marshalErr))
 				} else {
 					slog.Debug("", slog.String("peers", string(peersJSON)))
 				}

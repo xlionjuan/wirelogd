@@ -146,7 +146,7 @@ type handshakeTracker struct {
 	// dedupRetention bounds how many emitted timestamps each peer keeps
 	// for duplicate suppression.
 	dedupRetention int
-	peers      map[peerKey]*peerState
+	peers          map[peerKey]*peerState
 	// primed is false until the first successful snapshot established the
 	// baseline.
 	primed bool

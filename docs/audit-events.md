@@ -1,0 +1,144 @@
+# Audit events
+
+Wirelogd emits audit records as JSON Lines: one JSON object per line,
+newline-terminated, on the daemon's standard output. Every record is a
+self-contained object with `schema_version` and `event` keys, so a
+consumer can parse and index each line directly, without unescaping
+peer data embedded in a string.
+
+Audit records are separate from the general log lines (startup,
+shutdown, query failures, audit write failures). General lines go to
+the configured `-log-destination` with the configured `-log-format`
+and never carry audit fields; audit records never carry log
+scaffolding such as `level` or a message.
+
+## Schema
+
+Every record carries `schema_version` (currently the number `1`) and
+`event`. Timestamps are UTC RFC 3339 with available nanosecond
+precision, for example `2025-01-01T00:01:30.123456789Z`; trailing
+fractional zeros are trimmed.
+
+### `peer_handshake_observed`
+
+One handshake worth auditing.
+
+| Field | Meaning |
+| ----- | ------- |
+| `schema_version` | Schema version, currently `1`. |
+| `event` | `peer_handshake_observed`. |
+| `reason` | Why the handshake was emitted: `first_observed_handshake` or `after_handshake_gap`, the state model's values. |
+| `interface` | WireGuard interface name. |
+| `peer_public_key` | Peer public key in base64. |
+| `handshake_at` | The kernel's handshake timestamp at full precision. |
+| `observed_at` | When the snapshot reporting the handshake was taken. |
+| `endpoint_observed` | The peer's endpoint at observation time, UDP address form (IPv6 stays bracketed). Omitted when the peer has no endpoint. |
+| `allowed_ips` | The peer's allowed networks as complete CIDR strings, prefix length included. Omitted when the peer has none. |
+| `after_observation_gap` | `true` when failed queries happened between the previous successful snapshot and this one. Omitted when false. |
+
+An absent `endpoint_observed` or `allowed_ips` means the peer had no
+endpoint or no allowed networks at observation time; it is not an
+unknown value.
+
+### `peer_handshake_anomaly`
+
+An anomalous peer timestamp observation. Anomalies never emit a
+handshake event; the observed value still becomes the peer's new
+baseline, so later handshakes are recorded normally.
+
+| Field | Meaning |
+| ----- | ------- |
+| `schema_version` | Schema version, currently `1`. |
+| `event` | `peer_handshake_anomaly`. |
+| `diagnostic` | `backwards_timestamp`, `future_timestamp` or `handshake_reset`, the state model's values. |
+| `interface` | WireGuard interface name. |
+| `peer_public_key` | Peer public key in base64. |
+| `handshake_at` | The anomalous observed timestamp. Omitted for `handshake_reset`, where the kernel reported no completed handshake at all. |
+| `baseline_at` | The baseline the anomaly replaced. Omitted when the peer had no baseline yet. |
+| `observed_at` | When the snapshot was taken. |
+
+### `observation_interrupted`
+
+A WireGuard query failed: monitoring is interrupted and peer state is
+retained until a snapshot succeeds again. One record is written per
+failed poll attempt.
+
+| Field | Meaning |
+| ----- | ------- |
+| `schema_version` | Schema version, currently `1`. |
+| `event` | `observation_interrupted`. |
+| `observed_at` | When the failure was observed. |
+| `error` | The wrapped query error; it carries no key material. |
+
+### `observation_resumed`
+
+The first successful snapshot after one or more failed queries. The
+handshake events from that snapshot carry `after_observation_gap`:
+`true`, because handshakes during the interruption may have been
+coalesced or missed.
+
+| Field | Meaning |
+| ----- | ------- |
+| `schema_version` | Schema version, currently `1`. |
+| `event` | `observation_resumed`. |
+| `observed_at` | When the resuming snapshot was taken. |
+
+## Field policy
+
+Records contain only the fields listed above. Private keys, preshared
+keys and raw control responses never appear: the projected snapshot
+has no fields for them, so no code path can serialize them. The debug
+dump of the full peer snapshot is marshaled only when debug logging is
+enabled (`-debug`), and it carries only the interface name, public
+key, endpoint, allowed CIDRs and handshake timestamp.
+
+A record that cannot be written — for example when stdout is closed or
+blocked — is reported on the general log as one error line naming the
+event, and the daemon keeps running.
+
+## Destinations and modes
+
+- Audit records always go to standard output, always as JSON Lines.
+  `-log-format` does not change them.
+- `-log-destination stdout` (the default): general log lines share
+  stdout with the audit records. With the default `-log-format json`
+  every line on stdout is a JSON object; audit records are the ones
+  with an `event` key, general lines the ones with `level`.
+- `-log-destination syslog` or a file path: general log lines go there
+  and stdout carries only audit records.
+- Retention, rotation, indexing and forwarding are owned by the
+  deployment environment (journald, rsyslog or a log shipper).
+  Wirelogd does not rotate, index or forward anything.
+
+## Migrating old JSON consumers
+
+Previous releases reported peer activity as slog records whose `peer`
+attribute held the peer data escaped inside a JSON string, with a
+`state` of `active` or `inactive`:
+
+```json
+{"level":"info","peer":"{\"interface\":\"wg0\",\"public_key\":\"...\",\"endpoint\":\"...\",\"allowed_ips\":[...]}","state":"active","time":"2022-06-12T11:28:01+02:00"}
+```
+
+The first release replaces that output (#23):
+
+- Peer activity is now `peer_handshake_observed` records with the audit
+  fields at the top level. There is no `state` field:
+  classification moved to `reason`. A peer observed for the first
+  time reports `first_observed_handshake`, and a handshake that
+  follows a gap longer than the suppression threshold reports
+  `after_handshake_gap`. Inactivity transitions are no longer
+  inferred; the last recorded `handshake_at` answers the same audit
+  question.
+- Field mapping: `peer.interface` maps to `interface`;
+  `peer.public_key` to `peer_public_key`; `peer.endpoint` to
+  `endpoint_observed`; `peer.allowed_ips` to `allowed_ips` (an array of
+  complete CIDRs instead of bare addresses). The old log `time` splits
+  into `handshake_at` (the kernel timestamp) and `observed_at` (the
+  snapshot time).
+- Consumers that read peer activity from a `-log-destination syslog`
+  or file destination must read stdout instead: audit records no
+  longer follow `-log-destination`.
+- Consumers that parsed every line of stdout must select records by
+  the `event` key: under the default destination, general log lines
+  share the stream.

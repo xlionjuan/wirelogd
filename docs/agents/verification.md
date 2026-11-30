@@ -7,8 +7,8 @@
   `vet`, `lint`, `mod-tidy`, `build`, `test`, `vulncheck`, and mirrors the
   CI pipeline.
 - Every step of `just verify` is non-mutating: formatting is checked with a
-  diff (`golangci-lint fmt --diff`), `go mod tidy` must leave `go.mod` and
-  `go.sum` unchanged (`git diff --exit-code`), and no recipe rewrites source
+  diff (`golangci-lint fmt --diff`), module tidiness is checked with
+  `go mod tidy -diff` (which never writes files), and no recipe rewrites source
   files. The linter runs with `modules-download-mode: readonly`
   (`.golangci.yml`).
 - If `golangci-lint` is unavailable, run `go vet ./...` as the fallback
@@ -23,7 +23,7 @@
 
 | Recipe | Command | CI entry point |
 |--------|---------|----------------|
-| `build` | `go build -o wirelogd .` | `ci.yml` job `build` |
+| `build` | `go build` with `-ldflags` version injection | `ci.yml` job `build` |
 | `test` | `go test -race -shuffle=on ./...` | `ci.yml` job `test` |
 | `lint` | `golangci-lint run --timeout 5m` | `ci.yml` job `lint` |
 | `fmt-check` | `golangci-lint fmt --diff` | `ci.yml` job `lint` |
@@ -31,7 +31,7 @@
 | `test-e2e` | `go test -race -tags=e2e -count=1 ./...` | `e2e.yml`, manual dispatch only |
 | `vet` | `go vet ./...` | `just verify`; in CI the `govet` linter inside `lint` covers it |
 | `deps` | `go mod download` + `go mod verify` | `just verify` |
-| `mod-tidy` | `go mod tidy` + `git diff --exit-code go.mod go.sum` | `just verify` |
+| `mod-tidy` | `go mod tidy -diff` | `just verify` |
 
 CI calls the `just` recipes directly, so local and CI checks are the same
 commands and cannot drift apart. `ci.yml` runs on pushes to `main` and on

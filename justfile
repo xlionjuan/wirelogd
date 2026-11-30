@@ -11,13 +11,14 @@
 # docs/agents/verification.md for the recipe-to-job mapping.
 
 binary := "wirelogd"
+version := `git describe --always --dirty`
 
 # Run tests (default)
 default: test
 
-# Build the binary
+# Build the binary with the version from git
 build:
-    go build -o {{ binary }} .
+    go build -ldflags="-s -w -X 'main.version={{ version }}'" -o {{ binary }} .
 
 # Run unit tests with the race detector
 test:
@@ -58,10 +59,9 @@ mod-download:
 mod-verify:
     go mod verify
 
-# Check that `go mod tidy` leaves go.mod and go.sum unchanged
+# Check that go.mod and go.sum are tidy without rewriting them
 mod-tidy:
-    go mod tidy
-    git diff --exit-code go.mod go.sum
+    go mod tidy -diff
 
 # Full verification pipeline (completion gate; mirrors the CI jobs in order)
 verify: deps fmt-check vet lint mod-tidy build test vulncheck

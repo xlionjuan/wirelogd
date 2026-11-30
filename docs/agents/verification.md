@@ -3,8 +3,8 @@
 - Verify code changes with the narrowest meaningful recipe, and broaden
   verification for shared behavior, public interfaces, or CI changes.
 - **Run `just verify`** before opening or updating a PR, or before reporting
-  a code-changing task complete. It runs, in order: `deps`, `fmt-check`,
-  `vet`, `lint`, `mod-tidy`, `build`, `test`, `vulncheck`, and mirrors the
+  a code-changing task complete. It runs, in order: `mod-tidy`, `deps`,
+  `fmt-check`, `vet`, `lint`, `build`, `test`, `vulncheck`, and mirrors the
   CI pipeline.
 - Every step of `just verify` is non-mutating: formatting is checked with a
   diff (`golangci-lint fmt --diff`), module tidiness is checked with

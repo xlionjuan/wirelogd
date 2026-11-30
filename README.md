@@ -88,7 +88,7 @@ Build, test, and check the project with `just`:
 $ just build
 $ just test
 $ just lint
-$ just verify   # full pipeline: the same checks CI runs
+$ just verify   # full pipeline: CI checks plus module verification
 ```
 
 CI (`.github/workflows/ci.yml`) runs these same recipes on pushes to `main`

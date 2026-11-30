@@ -75,3 +75,19 @@ Configuration precedence is, by lowest (most easily overridden) to highest
 - hard-coded defaults
 - configuration file
 - command-line arguments
+
+## Development
+
+Build, test, and check the project with `just`:
+
+```
+$ just build
+$ just test
+$ just lint
+$ just verify   # full pipeline: the same checks CI runs
+```
+
+CI (`.github/workflows/ci.yml`) runs these same recipes on pushes to `main`
+and on pull requests; the E2E workflow is manual-only. See
+`docs/agents/verification.md` for the full recipe list, the local and CI
+entry points, and the recipe-to-job mapping.

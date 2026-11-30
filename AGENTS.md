@@ -11,3 +11,8 @@ See `docs/agents/triage-labels.md` when triaging issues.
 ### Domain docs
 
 Use the single-context layout. See `docs/agents/domain.md` when working with domain terms or architectural decisions.
+
+### Verification
+
+Run `just verify` before completing code-changing work. See
+`docs/agents/verification.md` for the recipe list and the mapping to CI.

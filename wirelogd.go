@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -164,40 +165,53 @@ func main() {
 	}
 	handshakes := newHandshakeTracker(time.Duration(config.Timeout) * time.Second)
 
+	// Audit records go to stdout as JSON Lines whatever the general
+	// log destination and format are (docs/audit-events.md).
+	audit := newEventWriter(os.Stdout)
+	// reportAuditWrite surfaces a failed audit write on the general
+	// log once, naming the event; monitoring continues either way.
+	reportAuditWrite := func(event string, err error) {
+		if err != nil {
+			slog.Error("write audit event", slog.String("event", event), slog.Any("error", err))
+		}
+	}
+
 	for {
 		snapshot, err := queryPeerSnapshot()
 		if err != nil {
 			// A failed query is reported as such and never feeds the
 			// state model an empty snapshot masquerading as a valid
-			// one. Peer state is retained and the observation gap is
-			// recorded; retry handling is #24.
+			// one. Peer state is retained and the interruption is
+			// recorded as an audit diagnostic; retry handling is #24.
 			slog.Error("WireGuard query failed", slog.Any("error", err))
 			handshakes.noteQueryFailure()
+			reportAuditWrite(eventObservationInterrupted, audit.writeObservationInterrupted(time.Now(), err))
 		} else {
-			peersJSON, _ := json.Marshal(snapshot.Peers)
-			slog.Debug("", slog.String("peers", string(peersJSON)))
+			// The debug dump of the whole snapshot is only marshaled
+			// when debug logging is enabled; it carries no key
+			// material because the projection has no fields for it.
+			if logger.Enabled(context.TODO(), slog.LevelDebug) {
+				peersJSON, marshalErr := json.Marshal(snapshot.Peers)
+				if marshalErr != nil {
+					slog.Error("marshal peer snapshot for debug output", slog.Any("error", marshalErr))
+				} else {
+					slog.Debug("", slog.String("peers", string(peersJSON)))
+				}
+			}
 
+			// One resumed record per recovery, before the snapshot's
+			// own findings; the snapshot's events carry the gap
+			// context.
+			gap := handshakes.observationGapPending()
 			events, diagnostics := handshakes.processSnapshot(snapshot)
+			if gap {
+				reportAuditWrite(eventObservationResumed, audit.writeObservationResumed(snapshot.ObservedAt))
+			}
 			for _, diagnostic := range diagnostics {
-				slog.Warn("",
-					slog.String("interface", diagnostic.Interface),
-					slog.String("public_key", diagnostic.PublicKey),
-					slog.String("diagnostic", string(diagnostic.Kind)),
-					slog.Time("handshake", diagnostic.Handshake),
-					slog.Time("baseline", diagnostic.Baseline),
-					slog.Time("observed_at", diagnostic.ObservedAt),
-				)
+				reportAuditWrite(eventPeerHandshakeAnomaly, audit.writePeerHandshakeAnomaly(diagnostic))
 			}
 			for _, event := range events {
-				slog.Info("",
-					slog.String("interface", event.Interface),
-					slog.String("public_key", event.PublicKey),
-					slog.String("endpoint", event.Endpoint),
-					slog.String("reason", string(event.Reason)),
-					slog.Time("handshake_at", event.HandshakeAt),
-					slog.Time("observed_at", event.ObservedAt),
-					slog.Bool("after_observation_gap", event.AfterObservationGap),
-				)
+				reportAuditWrite(eventPeerHandshakeObserved, audit.writeHandshakeEvent(event))
 			}
 		}
 

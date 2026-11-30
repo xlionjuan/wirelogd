@@ -7,10 +7,12 @@ consumer can parse and index each line directly, without unescaping
 peer data embedded in a string.
 
 Audit records are separate from the general log lines (startup,
-shutdown, query failures, audit write failures). General lines go to
-the configured `-log-destination` with the configured `-log-format`
-and never carry audit fields; audit records never carry log
-scaffolding such as `level` or a message.
+shutdown, query failures). General lines go to the configured
+`-log-destination` with the configured `-log-format` and never carry
+audit fields; audit records never carry log scaffolding such as
+`level` or a message. A failed audit write is reported on standard
+error as plain text — never through the general log destination and
+never on stdout.
 
 ## Schema
 
@@ -99,9 +101,28 @@ Failed queries get the same exclusion at their boundary: the
 in any output. Wirelogd therefore does not record why a query failed;
 diagnose the query with `wg` itself.
 
-A record that cannot be written — for example when stdout is closed or
-blocked — is reported on the general log as one error line naming the
-event, and the daemon keeps running.
+## Write failures
+
+A record that cannot be written — for example when stdout is closed,
+or is a pipe whose reader has exited — never reaches the audit stream
+and never stops the daemon. Each failed write is reported once on
+standard error as one plain-text line naming the record kind and the
+error, for example:
+
+    wirelogd: failed to write observation_interrupted record: write audit event: write /dev/stdout: broken pipe
+
+The report goes to stderr directly, not through the general log
+destination: every `-log-destination` may be the same broken stdout
+the audit write failed on, so the report cannot depend on the general
+log writer succeeding. Standard error carries diagnostics only.
+
+Broken pipes do not kill the daemon: SIGPIPE is registered in the
+daemon's signal set, so a write to a pipe without a reader returns
+`EPIPE` to the writer — reported like any write error — instead of
+terminating the process. A full pipe with a live reader behaves
+differently: the write blocks until the consumer drains the pipe, no
+error is returned and nothing is reported, and the daemon then waits
+on that write. Consumers should keep draining stdout.
 
 ## Destinations and modes
 
@@ -111,8 +132,8 @@ event, and the daemon keeps running.
   stdout with the audit records. With the default `-log-format json`
   every line on stdout is a JSON object; audit records are the ones
   with an `event` key, general lines the ones with `level`. General
-  lines never carry an `event` key — the failed-write report names
-  the record kind in a `record` field — so keying on `event` alone
+  lines never carry an `event` key, and audit write failures are
+  reported on stderr — never on stdout — so keying on `event` alone
   cannot misclassify a general line.
 - `-log-destination syslog` or a file path: general log lines go there
   and stdout carries only audit records.

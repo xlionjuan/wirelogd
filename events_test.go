@@ -626,3 +626,64 @@ func (w *shortWriteWriter) Write(p []byte) (int, error) {
 	}
 	return w.buf.Write(p)
 }
+
+// TestReportAuditWrite pins the failed-write reporting channel: a
+// failed audit write is reported as one greppable plain-text line
+// naming the record kind and the error, written to the report writer
+// directly — os.Stderr from the polling loop — because every slog
+// destination may be the same broken stdout the audit write failed
+// on, and slog never surfaces handler write errors to the caller.
+func TestReportAuditWrite(t *testing.T) {
+	t.Parallel()
+
+	writeErr := errors.New("write /dev/stdout: broken pipe")
+	var report bytes.Buffer
+	reportAuditWrite(&report, eventObservationInterrupted, writeErr)
+
+	out := report.String()
+	if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") {
+		t.Fatalf("report %q is not one newline-terminated line", out)
+	}
+	line := strings.TrimSuffix(out, "\n")
+	if !strings.Contains(line, eventObservationInterrupted) {
+		t.Errorf("report %q does not name the record kind", line)
+	}
+	if !strings.Contains(line, writeErr.Error()) {
+		t.Errorf("report %q does not carry the write error", line)
+	}
+
+	// A successful write reports nothing: stderr stays low-noise.
+	report.Reset()
+	reportAuditWrite(&report, eventPeerHandshakeObserved, nil)
+	if report.Len() != 0 {
+		t.Errorf("successful write reported %q, want silence", report.String())
+	}
+}
+
+// TestFailedAuditWriteKeepsLaterRecordsFlowing pins the polling
+// behavior around a failed audit write: the failure is reported once
+// and monitoring continues, so a destination that works again on a
+// later iteration serves records normally, with no reset step and no
+// extra reports.
+func TestFailedAuditWriteKeepsLaterRecordsFlowing(t *testing.T) {
+	t.Parallel()
+
+	var report bytes.Buffer
+
+	// One iteration with a failing audit destination.
+	broken := newEventWriter(errWriter{err: errors.New("write /dev/stdout: broken pipe")})
+	at := time.Date(2025, 1, 1, 0, 2, 0, 0, time.UTC)
+	reportAuditWrite(&report, eventObservationInterrupted, broken.writeObservationInterrupted(at, errors.New("query failed")))
+
+	// A later iteration with a healthy destination.
+	var buf bytes.Buffer
+	audit := newEventWriter(&buf)
+	resumedAt := time.Date(2025, 1, 1, 0, 3, 0, 0, time.UTC)
+	reportAuditWrite(&report, eventObservationResumed, audit.writeObservationResumed(resumedAt))
+
+	if got := strings.Count(report.String(), "\n"); got != 1 {
+		t.Errorf("report has %d lines, want the single failed-write line: %q", got, report.String())
+	}
+	record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
+	assertStringField(t, record, "event", eventObservationResumed)
+}

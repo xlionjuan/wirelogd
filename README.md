@@ -42,8 +42,12 @@ Usage of ./build/wirelogd-darwin-arm64:
 ```
 $ git clone <repo-url> <dest-path>
 $ cd <dest-path>
-$ make
-$ sudo task install
+$ just build
+$ sudo install -Dm755 wirelogd /usr/local/bin/wirelogd
+$ sudo install -Dm644 man/wirelogd.1 /usr/local/share/man/man1/wirelogd.1
+$ sudo install -Dm644 contrib/config.json /usr/local/share/wirelogd/config.json
+$ sudo install -Dm644 contrib/wirelogd.service /usr/local/share/wirelogd/wirelogd.service
+$ sudo sed -i -e 's|/usr|/usr/local|g' /usr/local/share/wirelogd/wirelogd.service
 $ sudo mkdir -p /etc/wirelogd
 $ sudo cp /usr/local/share/wirelogd/config.json /etc/wirelogd
 $ sudo cp /usr/local/share/wirelogd/wirelogd.service /etc/systemd/system/

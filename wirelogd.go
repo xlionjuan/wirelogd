@@ -169,10 +169,14 @@ func main() {
 	// log destination and format are (docs/audit-events.md).
 	audit := newEventWriter(os.Stdout)
 	// reportAuditWrite surfaces a failed audit write on the general
-	// log once, naming the event; monitoring continues either way.
-	reportAuditWrite := func(event string, err error) {
+	// log once, naming the record kind. The field is `record`, not
+	// `event`: under the default stdout destination the general log
+	// shares the audit stream, and an `event` key on a general line
+	// could mislead consumers keying on it. Monitoring continues
+	// either way.
+	reportAuditWrite := func(record string, err error) {
 		if err != nil {
-			slog.Error("write audit event", slog.String("event", event), slog.Any("error", err))
+			slog.Error("write audit event", slog.String("record", record), slog.Any("error", err))
 		}
 	}
 

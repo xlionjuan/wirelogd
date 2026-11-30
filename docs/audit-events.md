@@ -104,10 +104,22 @@ diagnose the query with `wg` itself.
 ## Write failures
 
 A record that cannot be written — for example when stdout is closed,
-or is a pipe whose reader has exited — never reaches the audit stream
-and never stops the daemon. Each failed write is reported once on
-standard error as one plain-text line naming the record kind and the
-error, for example:
+or is a pipe whose reader has exited — never stops the daemon, and a
+failed write can still leave a mark: the write may have accepted part
+of the record before failing. The writer tracks the line boundary by
+the bytes each write actually accepted. A partial record is patched
+with one standalone newline, so the residual prefix stays one bad
+line a consumer can skip — but the already-written half line itself
+cannot be recalled. When that patch fails too, the writer holds back
+every further record, reporting each as a failed write, until a
+boundary write succeeds again; the next record then starts on the
+new line that write created. A write that fails before accepting any
+byte leaves nothing on the stream: no blank line is inserted.
+
+Each failed write is reported once on standard error as one
+plain-text line naming the record kind and the error — best effort:
+if stderr is broken as well, there is nowhere left to report and the
+line is dropped. For example:
 
     wirelogd: failed to write observation_interrupted record: write audit event: write /dev/stdout: broken pipe
 
@@ -116,13 +128,13 @@ destination: every `-log-destination` may be the same broken stdout
 the audit write failed on, so the report cannot depend on the general
 log writer succeeding. Standard error carries diagnostics only.
 
-Broken pipes do not kill the daemon: SIGPIPE is registered in the
-daemon's signal set, so a write to a pipe without a reader returns
-`EPIPE` to the writer — reported like any write error — instead of
-terminating the process. A full pipe with a live reader behaves
-differently: the write blocks until the consumer drains the pipe, no
-error is returned and nothing is reported, and the daemon then waits
-on that write. Consumers should keep draining stdout.
+Broken pipes do not kill the daemon: SIGPIPE is ignored, so a write
+to a pipe without a reader returns `EPIPE` to the writer — reported
+like any write error — instead of terminating the process. A full
+pipe with a live reader behaves differently: the write blocks until
+the consumer drains the pipe, no error is returned and nothing is
+reported, and the daemon then waits on that write. Consumers should
+keep draining stdout.
 
 ## Destinations and modes
 
@@ -130,11 +142,20 @@ on that write. Consumers should keep draining stdout.
   `-log-format` does not change them.
 - `-log-destination stdout` (the default): general log lines share
   stdout with the audit records. With the default `-log-format json`
-  every line on stdout is a JSON object; audit records are the ones
-  with an `event` key, general lines the ones with `level`. General
-  lines never carry an `event` key, and audit write failures are
-  reported on stderr — never on stdout — so keying on `event` alone
-  cannot misclassify a general line.
+  every line on stdout is a JSON object as long as each write
+  completes normally; a failed write can leave one truncated bad line
+  (see Write failures). Audit records are the lines with an `event`
+  key, general lines the ones with `level`. General lines never carry
+  an `event` key, and audit write failures are reported on stderr —
+  never on stdout — so keying on `event` alone cannot misclassify a
+  general line. The sharing has a limit the audit writer cannot
+  repair: the general log is written by its own slog handler,
+  without the audit writer's line-boundary tracking, so a failed
+  general log write can truncate its line and whatever follows on
+  the shared stream — including the start of the next audit record.
+  Consumers who need every stdout line parseable should send the
+  general log elsewhere with `-log-destination syslog` or a file
+  path.
 - `-log-destination syslog` or a file path: general log lines go there
   and stdout carries only audit records.
 - `-log-format text` turns the general log lines into non-JSON

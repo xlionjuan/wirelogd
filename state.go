@@ -304,8 +304,9 @@ func (t *handshakeTracker) classify(key peerKey, obs peerObservation, st *peerSt
 		gap := h.Sub(st.handshake)
 		st.handshake = h
 		if gap > t.threshold {
-			// A handshake already reported once is never re-recorded,
-			// no matter how many times the baseline was rebased.
+			// A handshake still in the retention window is never
+			// re-recorded, no matter how many times the baseline was
+			// rebased.
 			if slices.Contains(st.emitted, h.UTC()) {
 				return nil, nil
 			}

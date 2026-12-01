@@ -50,15 +50,17 @@ peers without an interruption record; completeness is not guaranteed.
   handshakes completed while the daemon was down leave no record.
 - **Suppression.** Every observed handshake advances the peer's baseline.
   For a peer whose baseline is already a valid handshake, a record is
-  written only when the gap since the peer's previously observed handshake
+  selected only when the gap since the peer's previously observed handshake
   is strictly greater than the suppression threshold (`-timeout`, default
   300 seconds); a gap of at most the threshold — equal included — is
   suppressed without a record, so short reconnections within the threshold
   may be suppressed rather than reported. A peer whose baseline is still
   empty takes its first valid handshake as a first observation instead of
-  the gap rule. A timestamp already emitted and still retained for that
-  peer is deduplicated even if its gap exceeds the threshold, for example
-  after a backwards timestamp rebases the comparison.
+  the gap rule. A timestamp previously selected for an event and still
+  retained for that peer is deduplicated even if its gap exceeds the
+  threshold, for example after a backwards timestamp rebases the comparison.
+  The timestamp is retained before the stdout write is attempted, so a
+  failed write can leave an event missing without a later retry.
 - **Coalescing.** A snapshot carries each peer's *latest* handshake, so
   several handshakes that happen between two polls coalesce into one
   timestamp; the intermediate ones leave no separate record.
@@ -71,12 +73,13 @@ peers without an interruption record; completeness is not guaranteed.
 - **What a record does not say.** The kernel does not report who initiated
   a handshake, so the direction of a recorded handshake is unknown. There
   is no disconnect moment either: the absence of further records after a
-  handshake is not a disconnect, and the last written `handshake_at` is the
-  last handshake that met the audit conditions, not necessarily the peer's
-  latest one.
-- **Observation-time fields.** `endpoint_observed` and `allowed_ips` are the
-  values the snapshot reported at observation time, not values from the
-  moment of the handshake.
+  handshake is not a disconnect, and the last written `handshake_at` need
+  not be the latest qualifying handshake or the peer's latest handshake:
+  an audit write can fail.
+- **Snapshot fields.** `endpoint_observed` and `allowed_ips` come from the
+  current round's `Devices()` response, not necessarily from the handshake
+  moment. `observed_at` is sampled after `Devices()` succeeds; it is not the
+  exact time the kernel obtained the endpoint.
 - **Disappearing peers.** A peer absent from three consecutive successful
   snapshots loses its state — failed queries do not count as absences.
   When the peer reappears, a valid handshake already present in that

@@ -33,14 +33,15 @@ One handshake worth auditing.
 | `interface` | WireGuard interface name. |
 | `peer_public_key` | Peer public key in base64. |
 | `handshake_at` | The kernel's handshake timestamp at full precision. |
-| `observed_at` | When the snapshot reporting the handshake was taken. |
-| `endpoint_observed` | The peer's endpoint at observation time, UDP address form (IPv6 stays bracketed). Omitted when the peer has no endpoint. The wgctrl-go Linux parser drops the zone of IPv6 link-local endpoints. |
-| `allowed_ips` | The peer's allowed networks as complete CIDR strings, prefix length included. Omitted when the peer has none. |
+| `observed_at` | The daemon's clock sampled after the `Devices()` query returned successfully. |
+| `endpoint_observed` | The peer's endpoint from that query's snapshot, in UDP address form (IPv6 stays bracketed). Omitted when the peer has no endpoint. The wgctrl-go Linux parser drops the zone of IPv6 link-local endpoints. |
+| `allowed_ips` | The peer's allowed networks from that query's snapshot, as complete CIDR strings, prefix length included. Omitted when the peer has none. |
 | `after_observation_gap` | `true` when detected query failures happened between the previous successful snapshot and this one. Omitted when false; an unreported truncated dump does not set it. |
 
-An absent `endpoint_observed` or `allowed_ips` means the peer had no
-endpoint or no allowed networks at observation time; it is not an
-unknown value.
+An absent `endpoint_observed` or `allowed_ips` means the query's snapshot
+reported no endpoint or no allowed networks for the peer; it is not an
+unknown value. These fields need not reflect the handshake moment, and
+`observed_at` is not the exact time the kernel obtained the endpoint.
 
 The two records below were captured from a live run on a setup with two
 kernel WireGuard interfaces; both records are from the wg0 interface, and
@@ -77,7 +78,7 @@ baseline, so later handshakes are recorded normally.
 | `peer_public_key` | Peer public key in base64. |
 | `handshake_at` | The anomalous observed timestamp. Omitted for `handshake_reset`, where the kernel reported no completed handshake at all. |
 | `baseline_at` | The baseline the anomaly replaced. Omitted when the peer had no baseline yet. |
-| `observed_at` | When the snapshot was taken. |
+| `observed_at` | The daemon's clock sampled after the `Devices()` query returned successfully. |
 
 ### `observation_interrupted`
 
@@ -109,7 +110,7 @@ below shows the unit tests' assertion values:
 | ----- | ------- |
 | `schema_version` | Schema version, currently `1`. |
 | `event` | `observation_resumed`. |
-| `observed_at` | When the resuming snapshot was taken. |
+| `observed_at` | The daemon's clock sampled after the resuming `Devices()` query returned successfully. |
 
 ```json
 {"schema_version":1,"event":"observation_resumed","observed_at":"2025-01-01T00:03:00Z"}
@@ -164,6 +165,11 @@ every further record, reporting each as a failed write, until a
 boundary write succeeds again; the next record then starts on the
 new line that write created. A write that fails before accepting any
 byte leaves nothing on the stream: no blank line is inserted.
+
+The state model retains a handshake timestamp when it selects an event,
+before attempting the stdout write. If that write fails, the missing
+event may not be retried: a later observation of the same timestamp can
+be deduplicated while it remains in the peer's retained history.
 
 Each failed write is reported once on standard error as one
 plain-text line naming the record kind and the error — best effort:
@@ -271,10 +277,12 @@ The first release replaces that output (#23):
   empty handshake to a valid one (including after a reset), reports
   `first_observed_handshake`. An `after_handshake_gap` event requires a
   gap longer than the suppression threshold, but that alone does not
-  guarantee an event: a recently emitted timestamp still retained for that
-  peer is deduplicated, including after a backwards timestamp rebases the
-  comparison. The first snapshot after startup only
-  establishes the baselines, so a handshake already visible there
+  guarantee an event: a timestamp previously selected for an event and still
+  retained for that peer is deduplicated, including after a backwards
+  timestamp rebases the comparison. Selection precedes the stdout write,
+  so a failed write can leave an event missing without a later retry. The
+  first snapshot after startup only establishes the baselines, so a
+  handshake already visible there
   produces no handshake event. The baseline can still produce a future
   timestamp anomaly or an observation-resumed diagnostic after failures;
   routine rekeys within the threshold are likewise suppressed. Inactivity
@@ -287,8 +295,8 @@ The first release replaces that output (#23):
   complete CIDRs instead of bare addresses). The old log `time` is a
   separate matter: it was the moment the log line was emitted, not a
   kernel handshake time, and it has no exact counterpart.
-  `observed_at`, the snapshot time, is the closest equivalent;
-  `handshake_at` is new information — the kernel's handshake
+  `observed_at`, sampled after the snapshot query succeeds, is the closest
+  equivalent; `handshake_at` is new information — the kernel's handshake
   timestamp, which the old output never carried.
 - Consumers that read peer activity from a `-log-destination syslog`
   or file destination must read stdout instead: audit records no

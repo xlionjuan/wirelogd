@@ -31,6 +31,15 @@ one timestamp, and short reconnections within the threshold may be
 suppressed. The kernel does not report who initiated a handshake, and
 disconnects are not reported either.
 .PP
+An event's handshake timestamp is retained for deduplication when the event
+is selected, before the stdout write is attempted. Even a gap longer than
+the threshold can be deduplicated if that timestamp is still retained; a
+failed write can therefore leave an event missing without a later retry.
+The endpoint and allowed networks come from the current Devices() query's
+snapshot. The daemon samples observed_at after Devices() succeeds, not at
+the exact time the kernel obtained the endpoint; these fields need not
+describe the handshake moment.
+.PP
 Audit records are written to the daemon's standard output as JSON Lines,
 one JSON object per line, whatever the configured log destination and
 format; the general log follows \fB-log-destination\fP and

@@ -136,7 +136,9 @@ stdout JSON Lines arrive in the journal; journalctl -u wirelogd.service
 (default 48 KiB) can split a long stdout record across messages; skipping
 unparseable fragments can lose audit records. Configure the limit and
 collection strategy for the largest expected records. The unit's other
-messages can appear too; select records by event and schema_version.
+messages can appear too; filter identified non-audit messages and select
+records by event and schema_version. Monitor and handle unparseable messages
+as possible fragments or lost records rather than silently discarding them.
 Retention, rotation, indexing, forwarding and access control belong to
 the deployment environment.
 

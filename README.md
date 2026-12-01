@@ -56,7 +56,9 @@ peers without an interruption record; completeness is not guaranteed.
   suppressed without a record, so short reconnections within the threshold
   may be suppressed rather than reported. A peer whose baseline is still
   empty takes its first valid handshake as a first observation instead of
-  the gap rule.
+  the gap rule. A timestamp already emitted and still retained for that
+  peer is deduplicated even if its gap exceeds the threshold, for example
+  after a backwards timestamp rebases the comparison.
 - **Coalescing.** A snapshot carries each peer's *latest* handshake, so
   several handshakes that happen between two polls coalesce into one
   timestamp; the intermediate ones leave no separate record.
@@ -210,12 +212,14 @@ itself is refreshed on re-install, so new defaults stay visible.
 
 `just uninstall` removes the installed files, including the unit
 file — with or without a running systemd manager. Stopping and
-disabling the service happens only when systemd runs as PID 1:
-without a manager there is nothing to stop or disable, and a wants
-symlink left by an earlier enable may remain on disk under
-`/etc/systemd/system/multi-user.target.wants/`; it points at the
-removed unit, so it changes nothing, but delete it manually to leave
-no trace. Pass the same prefix you installed with
+disabling the service is attempted only when systemd runs as PID 1.
+Without a manager, a wants symlink left by an earlier enable may remain
+under `/etc/systemd/system/multi-user.target.wants/`. Even if it points
+to the removed source unit, it can enable the Debian package's unit of
+the same name at boot. Inspect the link and decide whether the packaged
+service should remain enabled: preserve it if that is intended; otherwise
+remove the `wirelogd.service` wants link, or disable the service once a
+manager is available. Pass the same prefix you installed with
 (`just uninstall /opt/wl`). It preserves the service account and the
 live configuration.
 
@@ -329,8 +333,10 @@ both are rejected before the daemon starts monitoring.
   strategy for the largest expected records. `-u` selects every
   message of the unit, so general log lines (under the default shared
   stdout), stderr diagnostics and systemd's own service messages can
-  appear too: an audit consumer should skip lines it cannot parse and
-  select records by their `event` and `schema_version` keys.
+  appear too. Filter out identified non-audit messages and select records
+  by their `event` and `schema_version` keys. Monitor and handle unparseable
+  messages as possible fragments or lost records; do not silently discard
+  them as ordinary log messages.
 - Retention, rotation, indexing, forwarding and access control are
   deployment responsibilities: wirelogd only writes the records and leaves
   storage to journald, rsyslog or a log shipper. The journal's own retention

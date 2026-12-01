@@ -227,8 +227,10 @@ written. Consumers should keep draining stdout and other output destinations.
   Journald's `LineMax=` can split a long stdout record across messages
   (default 48 KiB); skipping unparseable fragments can lose an audit record.
   Configure the limit and collection strategy for the largest expected
-  records. Select records by their `event` and `schema_version` keys. The
-  journal's retention and rate limits are configured in journald.conf.
+  records. Filter identified non-audit messages and select records by their
+  `event` and `schema_version` keys; monitor and handle unparseable messages
+  as possible fragments or lost records instead of silently discarding them.
+  The journal's retention and rate limits are configured in journald.conf.
 - Retention, rotation, indexing, forwarding and access control are owned
   by the deployment environment (journald, rsyslog or a log shipper).
   Wirelogd does not rotate, index or forward anything.
@@ -267,9 +269,11 @@ The first release replaces that output (#23):
   classification moved to `reason`. A peer observed for the first
   time with a valid handshake, or an already tracked peer changing from an
   empty handshake to a valid one (including after a reset), reports
-  `first_observed_handshake`, and a handshake that
-  follows a gap longer than the suppression threshold reports
-  `after_handshake_gap`. The first snapshot after startup only
+  `first_observed_handshake`. An `after_handshake_gap` event requires a
+  gap longer than the suppression threshold, but that alone does not
+  guarantee an event: a recently emitted timestamp still retained for that
+  peer is deduplicated, including after a backwards timestamp rebases the
+  comparison. The first snapshot after startup only
   establishes the baselines, so a handshake already visible there
   produces no handshake event. The baseline can still produce a future
   timestamp anomaly or an observation-resumed diagnostic after failures;

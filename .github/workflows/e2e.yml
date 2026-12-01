@@ -29,5 +29,10 @@ jobs:
           tool: just@1.59.0
           fallback: none
 
+      - name: Probe kernel WireGuard support
+        run: |
+          sudo unshare --net sh -c 'ip link add wge2eprobe type wireguard && ip link del wge2eprobe'
+          echo "kernel WireGuard is available inside a dedicated network namespace"
+
       - name: Run E2E tests
         run: just test-e2e

@@ -14,10 +14,13 @@
 - If `golangci-lint` is unavailable, run `go vet ./...` as the fallback
   static check, skip `lint` and `fmt-check`, and state in the PR body that
   the linter itself could not be run.
-- Do not treat E2E as a pre-completion requirement. `just test-e2e` needs a
-  privileged WireGuard environment; it is dispatched manually through the
-  `E2E` workflow and currently has no tagged tests. The real-environment
-  setup is tracked in #27.
+- Do not treat E2E as a pre-completion requirement. `just test-e2e` runs
+  the tagged E2E suite through `scripts/e2e/run-e2e.sh`, which provisions
+  a throwaway network namespace via the strongest available privilege
+  path (root, unprivileged user namespaces, or sudo) and reports an
+  unmet prerequisite — exit 77 — instead of faking a green run. It is
+  dispatched manually through the `E2E` workflow; see
+  `docs/e2e-verification.md` for the scenario list.
 
 ## Recipes and CI entry points
 
@@ -28,7 +31,7 @@
 | `lint` | `golangci-lint run --timeout 5m` | `ci.yml` job `lint` |
 | `fmt-check` | `golangci-lint fmt --diff` | `ci.yml` job `lint` |
 | `vulncheck` | `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` | `ci.yml` job `vulncheck` |
-| `test-e2e` | `go test -race -tags=e2e -count=1 ./...` | `e2e.yml`, manual dispatch only |
+| `test-e2e` | `scripts/e2e/run-e2e.sh`, which runs `go test -race -tags=e2e -count=1 ./...` inside a provisioned network namespace | `e2e.yml`, manual dispatch only |
 | `vet` | `go vet ./...` | `just verify`; in CI the `govet` linter inside `lint` covers it |
 | `deps` | `go mod download` + `go mod verify` | `just verify` |
 | `mod-tidy` | `go mod tidy -diff` | `just verify` |

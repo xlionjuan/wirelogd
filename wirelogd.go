@@ -210,16 +210,6 @@ func runDaemon(cfg wirelogdConfig, signals <-chan os.Signal, query func() (peerS
 	slog.Debug("", slog.String("config", string(configJSON)))
 	slog.Info("start wirelogd")
 
-	// Forward the first stop signal to the loop: closing stop lets the
-	// loop leave its wait at once. SIGPIPE stays ignored (see
-	// notifyStopSignals), so a broken output pipe never competes with
-	// the stop signals.
-	stop := make(chan struct{})
-	go func() {
-		<-signals
-		close(stop)
-	}()
-
 	handshakes := newHandshakeTracker(threshold)
 	// Audit records go to stdout as JSON Lines whatever the general
 	// log destination and format are (docs/audit-events.md).
@@ -247,7 +237,16 @@ func runDaemon(cfg wirelogdConfig, signals <-chan os.Signal, query func() (peerS
 		debugSnapshot: debugSnapshot,
 		refresh:       refresh,
 	}
-	loop.run(stop)
+	// The loop observes the stop signals directly. notifyStopSignals
+	// captured them before the log destination was opened, so a
+	// signal delivered during the open is already queued on the
+	// channel and stops scheduling before the first query: no
+	// forwarded stop channel stands between the signal and the loop's
+	// scheduling whose timing could let a delivered signal slip past
+	// and start one more poll. Production has no separate stop
+	// channel — only tests drive one — so stop is nil and the signals
+	// are the only way this loop stops.
+	loop.run(nil, signals)
 
 	slog.Info("stop wirelogd")
 	// Orderly cleanup: the stop line above is written before the
@@ -342,31 +341,42 @@ type pollLoop struct {
 	refresh time.Duration
 }
 
-// run polls until stop is signalled. Polls never overlap: the next
-// query starts only after the previous one returned and its records
-// were written. A stop signal stops scheduling — no further poll is
-// started.
-func (p *pollLoop) run(stop <-chan struct{}) {
+// run polls until a stop request is observed: stop closed, or one stop
+// signal arriving on signals. Polls never overlap: the next query
+// starts only after the previous one returned and its records were
+// written. A stop request stops scheduling — no further poll is
+// started, and the one already in flight still completes.
+func (p *pollLoop) run(stop <-chan struct{}, signals <-chan os.Signal) {
 	for {
 		select {
 		case <-stop:
 			return
+		case <-signals:
+			return
 		default:
 		}
 		p.pollOnce()
-		p.waitForRefresh(stop)
+		if p.waitForRefresh(stop, signals) {
+			return
+		}
 	}
 }
 
-// waitForRefresh waits one refresh interval, or returns at once when
-// stop is signalled while waiting: the wait is the part of scheduling
-// a stop signal can always interrupt.
-func (p *pollLoop) waitForRefresh(stop <-chan struct{}) {
+// waitForRefresh waits one refresh interval and reports whether a stop
+// request — stop closed, or a stop signal on signals — was observed
+// while waiting: the wait is the part of scheduling a stop request can
+// always interrupt, so a signal that arrived during a poll is honored
+// before the next one is scheduled.
+func (p *pollLoop) waitForRefresh(stop <-chan struct{}, signals <-chan os.Signal) (stopped bool) {
 	timer := time.NewTimer(p.refresh)
 	defer timer.Stop()
 	select {
 	case <-stop:
+		return true
+	case <-signals:
+		return true
 	case <-timer.C:
+		return false
 	}
 }
 

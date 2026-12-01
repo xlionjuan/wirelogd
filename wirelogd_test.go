@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,9 +32,9 @@ func auditLines(t *testing.T, buf string) []string {
 }
 
 // TestMain fails the test run when any test leaves a goroutine behind:
-// the daemon's goroutine lifecycle is this change's subject, so every
-// goroutine the daemon starts — the signal forwarder, the polling
-// loop — must have exited by the end of the run.
+// the daemon observes stop signals in its own scheduling, so it starts
+// no helper goroutines — every goroutine a test starts to drive the
+// daemon must have exited by the end of the run.
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
@@ -349,6 +350,62 @@ func TestRunDaemonStopsOnSignalAndClosesDestination(t *testing.T) {
 	}
 }
 
+// TestRunDaemonQueuedSignalStopsBeforeFirstPoll pins the scheduling
+// window a delivered stop signal could slip through: the signal is
+// delivered — queued on the channel notifyStopSignals captured —
+// while runDaemon is still opening the log destination, before the
+// polling loop is running. A signal that early must stop scheduling
+// before the first query: zero polls, not one more.
+func TestRunDaemonQueuedSignalStopsBeforeFirstPoll(t *testing.T) {
+	// Not parallel: it pins GOMAXPROCS and replaces the default slog
+	// logger.
+	prevDefault := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer slog.SetDefault(prevDefault)
+
+	// One P is the reproduction's shape: with no second processor,
+	// nothing can take the processor away from the single running
+	// goroutine between the log destination opening and the loop's
+	// first scheduling check, so a signal delivered during the open is
+	// guaranteed to be still unobserved there.
+	prevProcs := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+
+	for _, tt := range []struct {
+		name   string
+		signal os.Signal
+	}{
+		{name: "sigint", signal: os.Interrupt},
+		{name: "sigterm", signal: syscall.SIGTERM},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			signals := make(chan os.Signal, 1)
+
+			var calls int
+			query := func() (peerSnapshot, error) {
+				calls++
+				return testSnapshot(testEpoch), nil
+			}
+
+			// The signal arrives while the destination is being
+			// opened — queued on the signal channel before runDaemon
+			// reaches the loop, exactly as a signal delivered during
+			// a slow real open would be.
+			openLog := func(cfg wirelogdConfig) (*slog.Logger, io.Closer, error) {
+				signals <- tt.signal
+				return slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil
+			}
+
+			if code := runDaemon(defaultConfig(), signals, query, openLog); code != 0 {
+				t.Fatalf("runDaemon exit code = %d, want 0", code)
+			}
+			if calls != 0 {
+				t.Errorf("polls after a queued stop signal = %d, want 0: a delivered signal must stop scheduling before the first query", calls)
+			}
+		})
+	}
+}
+
 func TestOpenLoggerRejectsUnknownFormatBeforeOpening(t *testing.T) {
 	t.Parallel()
 	dest := filepath.Join(t.TempDir(), "wirelogd.log")
@@ -442,7 +499,7 @@ func TestPollLoopRunsAtConfiguredCadence(t *testing.T) {
 		audit:      newEventWriter(&auditBuf),
 		refresh:    refresh,
 	}
-	loop.run(stop)
+	loop.run(stop, nil)
 
 	if calls != wantPolls {
 		t.Fatalf("polls run = %d, want exactly %d", calls, wantPolls)
@@ -520,7 +577,7 @@ func TestPollLoopRetriesFailuresAndResumes(t *testing.T) {
 		audit:      newEventWriter(&auditBuf),
 		refresh:    refresh,
 	}
-	loop.run(stop)
+	loop.run(stop, nil)
 
 	if calls != 5 {
 		t.Fatalf("poll attempts = %d, want 5", calls)
@@ -604,7 +661,7 @@ func TestPollLoopShutdownWhileWaiting(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		loop.run(stop)
+		loop.run(stop, nil)
 		close(done)
 	}()
 
@@ -660,7 +717,7 @@ func TestPollLoopShutdownWhileQueryInFlight(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		loop.run(stop)
+		loop.run(stop, nil)
 		close(done)
 	}()
 
@@ -725,7 +782,7 @@ func TestPollLoopStopsBeforeFirstPoll(t *testing.T) {
 		audit:      newEventWriter(&auditBuf),
 		refresh:    time.Second,
 	}
-	loop.run(stop)
+	loop.run(stop, nil)
 
 	if calls != 0 {
 		t.Errorf("polls = %d, want 0: an already-stopped loop must not schedule", calls)

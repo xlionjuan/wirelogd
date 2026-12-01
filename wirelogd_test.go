@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"go.uber.org/goleak"
 )
 
 // auditLines splits an audit stream into its JSON Lines records. Each
@@ -26,6 +28,14 @@ func auditLines(t *testing.T, buf string) []string {
 		return nil
 	}
 	return strings.Split(trimmed, "\n")
+}
+
+// TestMain fails the test run when any test leaves a goroutine behind:
+// the daemon's goroutine lifecycle is this change's subject, so every
+// goroutine the daemon starts — the signal forwarder, the polling
+// loop — must have exited by the end of the run.
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
 }
 
 func TestLoadConfigFile(t *testing.T) {
@@ -241,7 +251,10 @@ func TestRunStartupVersionNeedsNoDestination(t *testing.T) {
 	defer func() { version = oldVersion }()
 
 	var stdout bytes.Buffer
-	if code := runStartup(cfg, true, &stdout, nil, nil); code != 0 {
+	// The -version path needs neither a query nor a log destination; the
+	// nil opener is never called, and the test asserts the destination
+	// was never opened.
+	if code := runStartup(cfg, true, &stdout, nil, nil, nil); code != 0 {
 		t.Fatalf("runStartup(-version) exit code = %d, want 0", code)
 	}
 	if got, want := stdout.String(), "wirelogd version vtest-runstartup\n"; got != want {
@@ -252,6 +265,18 @@ func TestRunStartupVersionNeedsNoDestination(t *testing.T) {
 	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("-version must not open the log destination; stat: %v", err)
 	}
+}
+
+// closeRecorder records that Close was called on the Closer it wraps,
+// so a test can observe the daemon closing the destination it opened.
+type closeRecorder struct {
+	io.Closer
+	closed *atomic.Bool
+}
+
+func (c closeRecorder) Close() error {
+	c.closed.Store(true)
+	return c.Closer.Close()
 }
 
 func TestRunDaemonStopsOnSignalAndClosesDestination(t *testing.T) {
@@ -271,12 +296,23 @@ func TestRunDaemonStopsOnSignalAndClosesDestination(t *testing.T) {
 		return testSnapshot(testEpoch), nil
 	}
 
+	// Wrap the real opener so the daemon's close of the destination it
+	// opened is observable from the test.
+	var destClosed atomic.Bool
+	openLog := func(cfg wirelogdConfig) (*slog.Logger, io.Closer, error) {
+		logger, closer, err := openLogger(cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		return logger, closeRecorder{Closer: closer, closed: &destClosed}, nil
+	}
+
 	oldDefault := slog.Default()
 	defer slog.SetDefault(oldDefault)
 
 	exited := make(chan int, 1)
 	go func() {
-		exited <- runDaemon(cfg, signals, query)
+		exited <- runDaemon(cfg, signals, query, openLog)
 	}()
 
 	<-queried
@@ -290,6 +326,12 @@ func TestRunDaemonStopsOnSignalAndClosesDestination(t *testing.T) {
 	}
 	if code != 0 {
 		t.Fatalf("runDaemon exit code = %d, want 0", code)
+	}
+
+	// The test's name promises the destination was closed: the daemon
+	// must have closed it before returning, not merely exited.
+	if !destClosed.Load() {
+		t.Errorf("runDaemon returned without closing the log destination")
 	}
 
 	// The general log destination saw the startup and shutdown lines,

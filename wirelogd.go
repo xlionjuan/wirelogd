@@ -52,13 +52,17 @@ var showVersion bool
 
 func init() {
 	// Define flags; they are parsed in main so that a test binary, which
-	// shares this package, can register its own flags first.
+	// shares this package, can register its own flags first. The refresh
+	// and timeout usage strings name the built-in defaults in the flag
+	// package's own format, because those values take effect through the
+	// layering in main: a zero flag default keeps an omitted flag from
+	// overriding the configuration file or the built-in default.
 	flag.StringVar(&configFile, "config", "", "path to JSON configuration file")
 	flag.StringVar(&configFromArgs.LogDestination, "log-destination", "stdout", "logging destination, could be \"stdout\", \"syslog\" or a file path")
 	flag.StringVar(&configFromArgs.LogFormat, "log-format", "json", "logging format, could be \"json\" or \"text\"")
 	flag.BoolVar(&configFromArgs.Debug, "debug", false, "enable debug logging")
-	flag.IntVar(&configFromArgs.Refresh, "refresh", 0, "refresh interval in seconds")
-	flag.Int64Var(&configFromArgs.Timeout, "timeout", 0, "handshake suppression threshold in seconds")
+	flag.IntVar(&configFromArgs.Refresh, "refresh", 0, "refresh interval in seconds (default 5s)")
+	flag.Int64Var(&configFromArgs.Timeout, "timeout", 0, "handshake suppression threshold in seconds (default 300s)")
 	flag.BoolVar(&showVersion, "version", false, "show version")
 }
 
@@ -79,7 +83,7 @@ func main() {
 	// the built-in defaults: defaults, then file, then flags.
 	cfg = applyFlagOverrides(cfg, configFromArgs, isFlagPassed)
 
-	os.Exit(runStartup(cfg, showVersion, os.Stdout, notifyStopSignals(), queryPeerSnapshot))
+	os.Exit(runStartup(cfg, showVersion, os.Stdout, notifyStopSignals(), queryPeerSnapshot, openLogger))
 }
 
 // defaultConfig returns the built-in configuration every layering step
@@ -175,26 +179,28 @@ func startupFailure(err error) {
 // needs no WireGuard query, so help and version work without WireGuard
 // query permissions; the flag package handles -h the same way, before
 // anything here runs. The daemon path configures logging and polls
-// until a stop signal arrives.
-func runStartup(cfg wirelogdConfig, showVersion bool, stdout io.Writer, signals <-chan os.Signal, query func() (peerSnapshot, error)) int {
+// until a stop signal arrives, opening the log destination through
+// openLog.
+func runStartup(cfg wirelogdConfig, showVersion bool, stdout io.Writer, signals <-chan os.Signal, query func() (peerSnapshot, error), openLog logOpener) int {
 	if showVersion {
 		printVersion(stdout)
 		return 0
 	}
-	return runDaemon(cfg, signals, query)
+	return runDaemon(cfg, signals, query, openLog)
 }
 
 // runDaemon validates the merged configuration, opens the general log
-// destination and drives the polling loop until a stop signal arrives.
-// It returns the process exit code; an orderly shutdown writes the stop
-// line and closes the log destination after the loop's last record.
-func runDaemon(cfg wirelogdConfig, signals <-chan os.Signal, query func() (peerSnapshot, error)) int {
+// destination through openLog and drives the polling loop until a stop
+// signal arrives. It returns the process exit code; an orderly
+// shutdown writes the stop line and closes the log destination after
+// the loop's last record.
+func runDaemon(cfg wirelogdConfig, signals <-chan os.Signal, query func() (peerSnapshot, error), openLog logOpener) int {
 	refresh, threshold, err := configDurations(cfg)
 	if err != nil {
 		startupFailure(err)
 	}
 
-	logger, logClose, err := openLogger(cfg)
+	logger, logClose, err := openLog(cfg)
 	if err != nil {
 		startupFailure(err)
 	}
@@ -253,6 +259,11 @@ func runDaemon(cfg wirelogdConfig, signals <-chan os.Signal, query func() (peerS
 	}
 	return 0
 }
+
+// logOpener opens the general log destination for the daemon path.
+// main wires openLogger; passing a different opener is the seam that
+// lets a test observe the destination's close.
+type logOpener func(cfg wirelogdConfig) (*slog.Logger, io.Closer, error)
 
 // openLogger validates the general log configuration and opens its
 // destination. The log format is validated before anything is opened,

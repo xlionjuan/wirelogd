@@ -48,22 +48,57 @@ with root, they are not part of `just verify`, and CI does not run them.
 Verify installation-layer changes (the contrib scripts, the systemd unit,
 the recipes themselves) on the narrowest surface that changed:
 
-- `shellcheck contrib/postinstall-deb.sh`, plus a POSIX shell syntax check
-  (`dash -n`) over the postinst and the `install`/`uninstall` shebang
-  scripts.
+- `shellcheck contrib/postinstall-deb.sh` and
+  `shellcheck contrib/preinstall-deb.sh`, plus a POSIX shell syntax
+  check (`dash -n`) over the preinst, the postinst and the
+  `install`/`uninstall` shebang scripts (render the recipes with
+  `just --dry-run install /usr` and pipe them through `dash -n`).
+- Reject the pathological prefixes: `just install 'wire log'`,
+  `just install 'a&b'`, `just install ''` and `just install opt/wl`
+  must all exit 1 with the validation error and must not touch the
+  system; a valid prefix (`/usr`, `/opt/wl`) must still install.
 - `systemd-analyze verify` on the unit as installed (after
   `just install`, or inside the package test container).
 - Exercise the Debian package in a disposable container with the layout
   `.goreleaser.yml` produces (executable in `/usr/bin`, unit in
-  `/lib/systemd/system`, sample in `/etc/wirelogd/config.json`, postinst
-  from contrib): install on a clean system without `/etc/wireguard`,
-  `setfacl` or a pre-existing `wirelogd` account, then upgrade over it
-  with a modified `/etc/wirelogd/wirelogd.json` and confirm the live
-  configuration survives while the packaged sample refreshes.
+  `/lib/systemd/system`, sample in `/usr/share/wirelogd/config.json`,
+  preinst and postinst from contrib): install on a clean system without
+  `/etc/wireguard`, `setfacl` or a pre-existing `wirelogd` account, then
+  upgrade over it with a modified `/etc/wirelogd/wirelogd.json` and
+  confirm the live configuration survives while the packaged sample
+  refreshes.
+- Exercise the upgrade from the old layout: install a package that
+  still ships `/etc/wirelogd/config.json` as a regular file with the
+  old unit reading it, edit that file (for example `timeout: 999`),
+  then upgrade to the redesigned package and confirm the edit survives
+  in `/etc/wirelogd/wirelogd.json` while dpkg removes the old
+  `/etc/wirelogd/config.json` path — the migration runs in the preinst,
+  so its timing relative to the unpack is what the test proves.
+- Confirm the enable state across that old-layout upgrade: disable the
+  unit before the upgrade and confirm it is still disabled afterwards
+  (the preset policy must not flip it); repeat with the unit enabled.
+- Confirm the account conflict cases: a pre-existing `wirelogd` group
+  without the account, and a pre-existing `wirelogd` account without
+  the group, must both install cleanly and leave a service that can
+  start.
 - With systemd running in the container, confirm the service starts as
   the `wirelogd` account, keeps `CAP_NET_ADMIN` (ambient), runs without
   `NLDEBUG` in its environment (including when a drop-in sets it),
   delivers stdout JSON Lines to the journal, and stops cleanly on
-  `systemctl stop`.
+  `systemctl stop`. When switching prefixes with `just install`, prove
+  the running process followed the unit: `enable --now` does not
+  restart an active unit, so restart it and compare `MainPID` before
+  and after, then check `/proc/<pid>/exe` points at the new prefix.
+- Without systemd as PID 1 (a plain container), run `just install`
+  then `just uninstall` and confirm the unit file is removed together
+  with the other installed files — file cleanup must not depend on a
+  running manager.
+- The container exercise builds its `.deb` with `dpkg-deb -b` on a
+  tree arranged to mirror `.goreleaser.yml`, so it proves the
+  maintainer scripts, the package layout and dpkg's upgrade semantics
+  — not the artifacts GoReleaser itself produces. The first
+  GoReleaser-built packages (bindir defaults, control fields,
+  dependency declarations such as `passwd`, the merged-/usr unit
+  destination) are checked by the #29 release dry run.
 - Kernel-level behavior — a real WireGuard interface, key material,
   multipart dumps — is #27 and stays out of scope here.

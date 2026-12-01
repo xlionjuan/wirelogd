@@ -42,6 +42,24 @@ An absent `endpoint_observed` or `allowed_ips` means the peer had no
 endpoint or no allowed networks at observation time; it is not an
 unknown value.
 
+The two records below were captured from a live run against two kernel
+WireGuard interfaces, with the suppression threshold lowered to 5
+seconds so the kernel's roughly two-minute rekey produced a gap event:
+
+```json
+{"schema_version":1,"event":"peer_handshake_observed","reason":"first_observed_handshake","interface":"wg0","peer_public_key":"NpmkklWMRlPLQr/cMPDHyk0rdZtgJcLe1UYy0Wshyi8=","handshake_at":"2026-12-01T00:39:47.386248462Z","observed_at":"2026-12-01T00:39:47.390013919Z","endpoint_observed":"127.0.0.1:20001","allowed_ips":["10.99.0.2/32"]}
+{"schema_version":1,"event":"peer_handshake_observed","reason":"after_handshake_gap","interface":"wg0","peer_public_key":"NpmkklWMRlPLQr/cMPDHyk0rdZtgJcLe1UYy0Wshyi8=","handshake_at":"2026-12-01T00:41:48.248525629Z","observed_at":"2026-12-01T00:41:48.521907008Z","endpoint_observed":"127.0.0.1:20001","allowed_ips":["10.99.0.2/32"]}
+```
+
+Read the first record as: the peer `NpmkklW…` of interface `wg0` completed
+a handshake the kernel stamped at `00:39:47.386248462`, and the poll that
+reported it sampled its observation clock at `00:39:47.390013919` — about
+four milliseconds later, because the kernel stamps the handshake and the
+daemon samples its observation clock separately. The second record is the
+same peer after the kernel rekeyed its session about 121 seconds later: the
+gap exceeds the 5-second threshold, so the handshake was recorded again
+with `reason` `after_handshake_gap`.
+
 ### `peer_handshake_anomaly`
 
 An anomalous peer timestamp observation. Anomalies never emit a
@@ -72,6 +90,10 @@ failed poll attempt.
 | `observed_at` | When the failure was observed. |
 | `error` | The fixed classification `query_failed`, never the error text: a wgctrl error chain can quote a raw control response verbatim, and those are excluded from every output. |
 
+```json
+{"schema_version":1,"event":"observation_interrupted","observed_at":"2025-01-01T00:02:00Z","error":"query_failed"}
+```
+
 ### `observation_resumed`
 
 The first successful snapshot after one or more failed queries. The
@@ -84,6 +106,14 @@ coalesced or missed.
 | `schema_version` | Schema version, currently `1`. |
 | `event` | `observation_resumed`. |
 | `observed_at` | When the resuming snapshot was taken. |
+
+```json
+{"schema_version":1,"event":"observation_resumed","observed_at":"2025-01-01T00:03:00Z"}
+```
+
+Together the two example records above read as: a query failed at
+`00:02:00`, monitoring was interrupted, and the first successful snapshot
+afterwards resumed it at `00:03:00`.
 
 ## Field policy
 
@@ -100,6 +130,16 @@ Failed queries get the same exclusion at their boundary: the
 `query_failed`, never the error text — the error text never appears
 in any output. Wirelogd therefore does not record why a query failed;
 diagnose the query with `wg` itself.
+
+One environment variable can defeat the exclusion in practice: a
+non-empty `NLDEBUG` makes the netlink layer underneath the WireGuard
+query log every netlink message, payload included, to standard error,
+and WireGuard device dumps can carry the interface private key and peer
+preshared keys. Never set `NLDEBUG` on a production daemon, and treat
+any output produced with it as secret-bearing: restrict access,
+destroy it, and do not forward it to the journal or a log shipper. The
+dependency baseline (#25) records the hazard; deployment verification
+(#26) checks that the service environment does not set it.
 
 ## Write failures
 
@@ -165,6 +205,10 @@ keep draining stdout.
   line as JSON will trip on the text lines. Audit consumers should
   send the general log elsewhere with `-log-destination syslog` or
   a file path and keep stdout purely audit records.
+- Under systemd the journal receives the stdout JSON Lines. Read them back
+  with `journalctl -u wirelogd.service -f -o cat`, which prints only each
+  record's text, one record per line. The journal's own retention and rate
+  limits are configured in journald.conf.
 - Retention, rotation, indexing and forwarding are owned by the
   deployment environment (journald, rsyslog or a log shipper).
   Wirelogd does not rotate, index or forward anything.
@@ -178,6 +222,15 @@ attribute held the peer data escaped inside a JSON string, with a
 ```json
 {"level":"info","peer":"{\"interface\":\"wg0\",\"public_key\":\"...\",\"endpoint\":\"...\",\"allowed_ips\":[\"192.0.2.10\",\"2001:db8:10::2\"]}","state":"active","time":"2022-06-12T11:28:01+02:00"}
 ```
+
+The same peer activity is now one self-contained JSON object per line:
+
+```json
+{"schema_version":1,"event":"peer_handshake_observed","reason":"after_handshake_gap","interface":"wg0","peer_public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","handshake_at":"2025-01-01T00:01:30.123456789Z","observed_at":"2025-01-01T00:01:35.987654321Z","endpoint_observed":"[2001:db8::1]:51820","allowed_ips":["192.0.2.0/24","2001:db8:10::/64"],"after_observation_gap":true}
+```
+
+Gate parsing on `schema_version`: version `1` is the first-release schema,
+and the record fields are subject to change only with a new version.
 
 The first release replaces that output (#23):
 

@@ -635,6 +635,115 @@ func TestPollLoopRetriesFailuresAndResumes(t *testing.T) {
 	assertUTCTimestamp(t, event, "observed_at", resumedAt.Add(10*time.Second))
 }
 
+// TestPollLoopResumesWithExistingBaseline covers the recovery round a
+// peer with an established baseline goes through: consecutive query
+// failures retain its state, and the first successful snapshot after
+// them both reports the resumption and classifies the peer's
+// qualifying handshake against the retained baseline — an
+// after-handshake-gap event carrying the observation-gap flag. A
+// regression that resets the tracker from the polling wiring, or
+// skips the recovery round's classification, breaks one of the two.
+func TestPollLoopResumesWithExistingBaseline(t *testing.T) {
+	// Not parallel: a real-timer cadence test, and it mutates the
+	// process's default slog logger (see
+	// TestPollLoopRetriesFailuresAndResumes for the reasoning).
+	prevDefault := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer slog.SetDefault(prevDefault)
+
+	const refresh = 100 * time.Millisecond
+
+	var auditBuf bytes.Buffer
+	stop := make(chan struct{})
+
+	t0 := testEpoch
+	// The peer's baseline handshake is t0; the qualifying handshake
+	// after the failures lies 400 seconds past it, beyond the
+	// 300-second suppression threshold.
+	qualifying := t0.Add(400 * time.Second)
+	resumedAt := t0.Add(time.Hour)
+
+	var calls int
+	query := func() (peerSnapshot, error) {
+		calls++
+		switch calls {
+		case 1:
+			// A successful snapshot before any failure: the peer's
+			// baseline exists when the failures begin. The first
+			// successful snapshot only establishes it and reports
+			// nothing.
+			return testSnapshot(t0, testObservation(ifaceMain, keyA, t0)), nil
+		case 2, 3:
+			// Consecutive failures with the baseline in place.
+			return peerSnapshot{}, errors.New("transient query failure")
+		default:
+			// The first success after the failures is the recovery
+			// round. Stop scheduling from inside this poll: the loop
+			// must finish it and not start another.
+			close(stop)
+			return testSnapshot(resumedAt, testObservation(ifaceMain, keyA, qualifying)), nil
+		}
+	}
+
+	loop := &pollLoop{
+		query:      query,
+		handshakes: newHandshakeTracker(testThreshold),
+		audit:      newEventWriter(&auditBuf),
+		refresh:    refresh,
+	}
+	loop.run(stop, nil)
+
+	if calls != 4 {
+		t.Fatalf("poll attempts = %d, want 4", calls)
+	}
+
+	// The audit stream: two interruptions, then the recovery round
+	// reporting the resumption and the peer's qualifying handshake
+	// from one snapshot — in that order.
+	lines := auditLines(t, auditBuf.String())
+	wantKinds := []string{
+		eventObservationInterrupted,
+		eventObservationInterrupted,
+		eventObservationResumed,
+		eventPeerHandshakeObserved,
+	}
+	if len(lines) != len(wantKinds) {
+		t.Fatalf("audit records = %d, want %d: %q", len(lines), len(wantKinds), auditBuf.String())
+	}
+	for i, want := range wantKinds {
+		record := decodeAuditLine(t, lines[i])
+		assertStringField(t, record, "event", want)
+	}
+
+	// The interrupted records classify the failure and never quote it.
+	for _, i := range []int{0, 1} {
+		record := decodeAuditLine(t, lines[i])
+		assertStringField(t, record, "error", auditErrorQueryFailed)
+	}
+
+	resumedRecord := decodeAuditLine(t, lines[2])
+	assertUTCTimestamp(t, resumedRecord, "observed_at", resumedAt)
+
+	// The recovery round's handshake follows the normal rules against
+	// the retained baseline — an after-handshake-gap event — and the
+	// failed queries in between put the observation-gap flag on it.
+	event := decodeAuditLine(t, lines[3])
+	assertRecordKeys(t, event,
+		"schema_version", "event", "reason", "interface", "peer_public_key",
+		"handshake_at", "observed_at", "endpoint_observed", "after_observation_gap")
+	assertNumberField(t, event, "schema_version", "1")
+	assertStringField(t, event, "event", eventPeerHandshakeObserved)
+	assertStringField(t, event, "reason", string(reasonAfterHandshakeGap))
+	assertStringField(t, event, "interface", ifaceMain)
+	assertStringField(t, event, "peer_public_key", keyA)
+	assertStringField(t, event, "endpoint_observed", testEndpoint)
+	assertUTCTimestamp(t, event, "handshake_at", qualifying)
+	assertUTCTimestamp(t, event, "observed_at", resumedAt)
+	if got := event["after_observation_gap"]; got != true {
+		t.Errorf("after_observation_gap = %#v, want true", got)
+	}
+}
+
 func TestPollLoopShutdownWhileWaiting(t *testing.T) {
 	// Not parallel: a real-timer shutdown test. The refresh interval
 	// is far longer than the test: leaving the wait must come from the

@@ -117,7 +117,11 @@ install prefix=prefix:
         useradd --system --user-group --home-dir /run/wirelogd \
             --shell /usr/sbin/nologin wirelogd
     fi
-    if command -v systemctl >/dev/null 2>&1; then
+    # Mirror contrib/postinstall-deb.sh: /run/systemd/system exists only
+    # when systemd runs as PID 1. systemctl may be installed while no
+    # manager is running (containers, chroots); skip the manager steps
+    # instead of failing under set -e.
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl daemon-reload
         systemctl enable --now wirelogd.service
     else
@@ -137,7 +141,9 @@ uninstall prefix=prefix:
             exit 1
             ;;
     esac
-    if command -v systemctl >/dev/null 2>&1; then
+    # Mirror contrib/postinstall-deb.sh: only talk to the manager when
+    # systemd runs as PID 1 (see the install recipe).
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl disable --now wirelogd.service >/dev/null 2>&1 || true
         rm -f /etc/systemd/system/wirelogd.service
         systemctl daemon-reload

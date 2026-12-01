@@ -42,9 +42,10 @@ An absent `endpoint_observed` or `allowed_ips` means the peer had no
 endpoint or no allowed networks at observation time; it is not an
 unknown value.
 
-The two records below were captured from a live run against two kernel
-WireGuard interfaces, with the suppression threshold lowered to 5
-seconds so the kernel's roughly two-minute rekey produced a gap event:
+The two records below were captured from a live run on a setup with two
+kernel WireGuard interfaces; both records are from the wg0 interface, and
+the suppression threshold was lowered to 5 seconds so the kernel's roughly
+two-minute rekey produced a gap event:
 
 ```json
 {"schema_version":1,"event":"peer_handshake_observed","reason":"first_observed_handshake","interface":"wg0","peer_public_key":"NpmkklWMRlPLQr/cMPDHyk0rdZtgJcLe1UYy0Wshyi8=","handshake_at":"2026-12-01T00:39:47.386248462Z","observed_at":"2026-12-01T00:39:47.390013919Z","endpoint_observed":"127.0.0.1:20001","allowed_ips":["10.99.0.2/32"]}
@@ -209,8 +210,8 @@ keep draining stdout.
   with `journalctl -u wirelogd.service -f -o cat`, which prints only each
   record's text, one record per line. The journal's own retention and rate
   limits are configured in journald.conf.
-- Retention, rotation, indexing and forwarding are owned by the
-  deployment environment (journald, rsyslog or a log shipper).
+- Retention, rotation, indexing, forwarding and access control are owned
+  by the deployment environment (journald, rsyslog or a log shipper).
   Wirelogd does not rotate, index or forward anything.
 
 ## Migrating old JSON consumers

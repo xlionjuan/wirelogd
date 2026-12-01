@@ -64,10 +64,6 @@ format.
 \fB-version\fP[=false]
 	show version and exit
 
-.PP
-\fB-help\fP[=false]
-	help for wirelogd
-
 .SH CONFIGURATION
 .PP
 A JSON configuration file can be passed with \fB-config\fP. Keys absent from
@@ -80,9 +76,16 @@ duration produces a startup error before monitoring starts.
 
 .SH FILES
 .PP
+/etc/wirelogd/wirelogd.json
+live configuration file read by the shipped systemd unit; created from
+the sample on first install and never overwritten, so upgrades preserve
+it
+
+.PP
 /etc/wirelogd/config.json
-default configuration file used by the shipped systemd unit; the sample
-is contrib/config.json in the wirelogd source
+the sample configuration the Debian package ships, from
+contrib/config.json in the wirelogd source; dpkg refreshes it on
+upgrades, and it bootstraps the live configuration on first install
 
 .SH SIGNALS
 .PP
@@ -102,8 +105,8 @@ it to the journal or a log shipper.
 .PP
 The shipped unit runs the daemon as a dedicated wirelogd account granted
 CAP_NET_ADMIN, the Linux kernel query permission, and starts it with
-/etc/wirelogd/config.json. The daemon's stdout JSON Lines arrive in the
-journal; journalctl -u wirelogd.service -o cat -f streams each record as
+/etc/wirelogd/wirelogd.json. The daemon's stdout JSON Lines arrive in the
+journal; journalctl -u wirelogd.service -f -o cat streams each record as
 one line. Retention, rotation, indexing, forwarding and access control
 belong to the deployment environment.
 

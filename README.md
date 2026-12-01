@@ -35,7 +35,7 @@ full precision.
   already visible in that snapshot is not reported.
 - **Suppression.** Every observed handshake advances the peer's baseline,
   but a record is written only when the gap since the peer's previously
-  recorded handshake is strictly greater than the suppression threshold
+  observed handshake is strictly greater than the suppression threshold
   (`-timeout`, default 300 seconds). A gap of at most the threshold — equal
   included — is suppressed without a record, so short reconnections within
   the threshold never appear.
@@ -107,13 +107,18 @@ permissions.
 
 ### Install from source
 
-`just install` builds the daemon with the existing build target and installs
-the executable, the sample configuration, the manual page and the systemd
-unit — under the default prefix, or under a custom prefix passed to the
-recipe (#26). A fresh installation and an upgrade on a supported Debian
+`just install` installs the executable, the sample configuration, the
+manual page and the systemd unit. It uses the existing build product: the
+recipe stops and asks for `just build` first when the binary is missing.
+The executable, the sample configuration and the manual page go under the
+default prefix, or a custom prefix passed to the recipe, while the unit
+always goes to `/etc/systemd/system`, which every systemd searches
+independently of the prefix, with `ExecStart` rendered for the chosen
+prefix (#26). The live configuration `/etc/wirelogd/wirelogd.json` is
+created from the sample only when absent, so re-installing or upgrading
+preserves it. A fresh installation and an upgrade on a supported Debian
 system succeed without `/etc/wireguard`, without `setfacl` and without a
-pre-existing service account, and upgrades preserve the local configuration
-(#26).
+pre-existing service account (#26).
 
 ### systemd service
 

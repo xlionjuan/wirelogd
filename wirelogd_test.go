@@ -408,43 +408,63 @@ func TestRunDaemonQueuedSignalStopsBeforeFirstPoll(t *testing.T) {
 
 func TestGuardLogOpenHandoffPreservesStop(t *testing.T) {
 	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
-		for i := 0; i < 1000; i++ {
-			signals := make(chan os.Signal, 1)
-			var exited atomic.Bool
-			open := func(wirelogdConfig) (*slog.Logger, io.Closer, error) {
-				signals <- sig
-				return slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil
-			}
-			guard := guardLogOpen(signals, open, func(int) { exited.Store(true) })
-			_, _, err := guard(defaultConfig())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !exited.Load() {
+		t.Run(sig.String(), func(t *testing.T) {
+			t.Run("before handoff", func(t *testing.T) {
+				signals := make(chan os.Signal, 1)
+				exited := make(chan int, 1)
+				open := func(wirelogdConfig) (*slog.Logger, io.Closer, error) {
+					signals <- sig
+					if code := <-exited; code != 0 {
+						t.Errorf("exit code = %d, want 0", code)
+					}
+					return nil, nil, nil
+				}
+				guard := guardLogOpen(signals, open, func(code int) { exited <- code })
+				if _, _, err := guard(defaultConfig()); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case got := <-signals:
+					t.Errorf("unexpected retained signal: %v", got)
+				default:
+				}
+			})
+			t.Run("selected before handoff, handled after", func(t *testing.T) {
+				signals := make(chan os.Signal, 1)
+				selected := make(chan struct{})
+				handoff := make(chan struct{})
+				var exits atomic.Int32
+				open := func(wirelogdConfig) (*slog.Logger, io.Closer, error) {
+					signals <- sig
+					<-selected
+					return nil, nil, nil
+				}
+				guard := guardLogOpenWithHooks(signals, open, func(int) { exits.Add(1) },
+					func() { close(selected); <-handoff }, func() { close(handoff) })
+				if _, _, err := guard(defaultConfig()); err != nil {
+					t.Fatal(err)
+				}
+				if got := exits.Load(); got != 0 {
+					t.Errorf("exit calls = %d, want 0", got)
+				}
 				select {
 				case got := <-signals:
 					if got != sig {
-						t.Fatalf("signal = %v, want %v", got, sig)
+						t.Errorf("signal = %v, want %v", got, sig)
 					}
 				default:
-					t.Fatal("handoff lost the stop signal")
+					t.Error("handoff lost the stop signal")
 				}
-			}
-			// The watcher has joined: a later stop must remain queued for
-			// the normal daemon shutdown and must not call exit.
-			exited.Store(false)
-			select {
-			case <-signals:
-			default:
-			}
-			signals <- sig
-			if exited.Load() {
-				t.Fatal("startup watcher survived the handoff")
-			}
-			if got := <-signals; got != sig {
-				t.Fatalf("post-handoff signal = %v, want %v", got, sig)
-			}
-		}
+				// A later signal also remains queued after the watcher joins.
+				signals <- sig
+				if got := <-signals; got != sig {
+					t.Errorf("post-handoff signal = %v, want %v", got, sig)
+				}
+				if got := exits.Load(); got != 0 {
+					t.Errorf("exit calls after handoff = %d, want 0", got)
+				}
+			})
+		})
 	}
 }
 

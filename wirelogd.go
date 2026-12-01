@@ -272,6 +272,11 @@ type logOpener func(cfg wirelogdConfig) (*slog.Logger, io.Closer, error)
 // is sufficient to stop scheduling. Before the handoff no daemon records
 // have been written; process exit lets the OS close any acquired descriptors.
 func guardLogOpen(signals chan os.Signal, open logOpener, exit func(int)) logOpener {
+	return guardLogOpenWithHooks(signals, open, exit, nil, nil)
+}
+
+// guardLogOpenWithHooks exposes synchronization points for testing the handoff.
+func guardLogOpenWithHooks(signals chan os.Signal, open logOpener, exit func(int), selected, handoff func()) logOpener {
 	return func(cfg wirelogdConfig) (*slog.Logger, io.Closer, error) {
 		var mu sync.Mutex
 		handedOff := false
@@ -281,6 +286,9 @@ func guardLogOpen(signals chan os.Signal, open logOpener, exit func(int)) logOpe
 			defer close(joined)
 			select {
 			case sig := <-signals:
+				if selected != nil {
+					selected()
+				}
 				mu.Lock()
 				if !handedOff {
 					exit(0)
@@ -300,6 +308,9 @@ func guardLogOpen(signals chan os.Signal, open logOpener, exit func(int)) logOpe
 		mu.Lock()
 		handedOff = true
 		mu.Unlock()
+		if handoff != nil {
+			handoff()
+		}
 		close(finished)
 		<-joined
 		return logger, closer, err

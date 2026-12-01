@@ -85,10 +85,32 @@ clean:
 install prefix=prefix:
     #!/bin/sh
     set -e
-    case "{{ prefix }}" in
+    # The prefix reaches shell code, a sed replacement and the unit's
+    # ExecStart line; only a non-empty absolute path of plain
+    # characters is safe at all three layers. quote() makes the
+    # assignment inert for the shell; the whitelist then rejects
+    # anything another layer could reinterpret ('wire log' would split
+    # ExecStart, 'a&b' would repeat the sed match, '' would aim rm at
+    # /bin, 'opt/wl' is not a path systemd accepts).
+    prefix={{ quote(prefix) }}
+    case "$prefix" in
         *=*)
             echo "error: pass the prefix positionally, not name=value:" \
-                "just install /usr (got '{{ prefix }}')" >&2
+                "just install /usr (got '$prefix')" >&2
+            exit 1
+            ;;
+    esac
+    case "$prefix" in
+        ''|*[!A-Za-z0-9/._+-]*)
+            echo "error: invalid prefix '$prefix': use a non-empty" \
+                "absolute path of letters, digits and / . _ + -" >&2
+            exit 1
+            ;;
+    esac
+    case "$prefix" in
+        /*) ;;
+        *)
+            echo "error: invalid prefix '$prefix': it must start with /" >&2
             exit 1
             ;;
     esac
@@ -96,25 +118,40 @@ install prefix=prefix:
         echo "error: {{ binary }} not found; run 'just build' first" >&2
         exit 1
     fi
-    install -Dm755 {{ binary }} "{{ prefix }}/bin/{{ binary }}"
-    install -Dm644 man/wirelogd.1 "{{ prefix }}/share/man/man1/wirelogd.1"
-    install -Dm644 contrib/config.json "{{ prefix }}/share/wirelogd/config.json"
+    install -Dm755 {{ binary }} "$prefix/bin/{{ binary }}"
+    install -Dm644 man/wirelogd.1 "$prefix/share/man/man1/wirelogd.1"
+    install -Dm644 contrib/config.json "$prefix/share/wirelogd/config.json"
     # The unit ships with the Debian binary path; render ExecStart for
     # this prefix. /etc/systemd/system is on the unit search path of every
     # systemd, independent of the prefix chosen for the other files.
     install -Dm644 contrib/wirelogd.service /etc/systemd/system/wirelogd.service
-    sed -i "s|^ExecStart=.*|ExecStart={{ prefix }}/bin/{{ binary }} -config /etc/wirelogd/wirelogd.json|" \
+    sed -i "s|^ExecStart=.*|ExecStart=$prefix/bin/{{ binary }} -config /etc/wirelogd/wirelogd.json|" \
         /etc/systemd/system/wirelogd.service
-    grep -qx "ExecStart={{ prefix }}/bin/{{ binary }} -config /etc/wirelogd/wirelogd.json" \
+    grep -qx "ExecStart=$prefix/bin/{{ binary }} -config /etc/wirelogd/wirelogd.json" \
         /etc/systemd/system/wirelogd.service
-    # The live configuration is created from the sample only when absent:
-    # upgrades and re-installs preserve local configuration.
+    # The live configuration is created only when absent: upgrades and
+    # re-installs preserve it, and a legacy /etc/wirelogd/config.json
+    # (the old installation's live configuration) is adopted before the
+    # packaged sample, mirroring the Debian preinst migration.
     install -d -m 0755 /etc/wirelogd
     if [ ! -e /etc/wirelogd/wirelogd.json ]; then
-        install -m 0644 "{{ prefix }}/share/wirelogd/config.json" /etc/wirelogd/wirelogd.json
+        if [ -f /etc/wirelogd/config.json ]; then
+            install -m 0644 /etc/wirelogd/config.json \
+                /etc/wirelogd/wirelogd.json
+        else
+            install -m 0644 "$prefix/share/wirelogd/config.json" \
+                /etc/wirelogd/wirelogd.json
+        fi
+    fi
+    # A pre-existing wirelogd group or account must not break the
+    # install: ensure both halves exist independently. A lone group
+    # would make useradd --user-group fail, a lone account would leave
+    # the unit's Group= unresolved.
+    if ! getent group wirelogd >/dev/null 2>&1; then
+        groupadd --system wirelogd
     fi
     if ! getent passwd wirelogd >/dev/null 2>&1; then
-        useradd --system --user-group --home-dir /run/wirelogd \
+        useradd --system --gid wirelogd --home-dir /run/wirelogd \
             --shell /usr/sbin/nologin wirelogd
     fi
     # Mirror contrib/postinstall-deb.sh: /run/systemd/system exists only
@@ -129,15 +166,31 @@ install prefix=prefix:
     fi
 
 # Uninstall the files installed by `install` under the given prefix
-# (positional: `just uninstall /opt/wl`). The service account and the
-# live configuration under /etc/wirelogd are preserved.
+# (positional: `just uninstall /opt/wl`; pass the same prefix you
+# installed with). The service account and the live configuration
+# under /etc/wirelogd are preserved.
 uninstall prefix=prefix:
     #!/bin/sh
     set -e
-    case "{{ prefix }}" in
+    prefix={{ quote(prefix) }}
+    case "$prefix" in
         *=*)
             echo "error: pass the prefix positionally, not name=value:" \
-                "just uninstall /usr (got '{{ prefix }}')" >&2
+                "just uninstall /usr (got '$prefix')" >&2
+            exit 1
+            ;;
+    esac
+    case "$prefix" in
+        ''|*[!A-Za-z0-9/._+-]*)
+            echo "error: invalid prefix '$prefix': use a non-empty" \
+                "absolute path of letters, digits and / . _ + -" >&2
+            exit 1
+            ;;
+    esac
+    case "$prefix" in
+        /*) ;;
+        *)
+            echo "error: invalid prefix '$prefix': it must start with /" >&2
             exit 1
             ;;
     esac
@@ -145,13 +198,19 @@ uninstall prefix=prefix:
     # systemd runs as PID 1 (see the install recipe).
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl disable --now wirelogd.service >/dev/null 2>&1 || true
-        rm -f /etc/systemd/system/wirelogd.service
+    fi
+    # The unit file is a plain file installed by `install`: remove it
+    # whether or not a manager is running. rm needs no manager, and
+    # leaving the unit behind would keep a stale service definition on
+    # systems without one.
+    rm -f /etc/systemd/system/wirelogd.service
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl daemon-reload
         systemctl reset-failed wirelogd.service >/dev/null 2>&1 || true
     fi
-    rm -f "{{ prefix }}/bin/{{ binary }}"
-    rm -f "{{ prefix }}/share/man/man1/wirelogd.1"
-    rm -f "{{ prefix }}/share/wirelogd/config.json"
-    rmdir --ignore-fail-on-non-empty "{{ prefix }}/share/wirelogd" \
-        "{{ prefix }}/share/man/man1" "{{ prefix }}/share/man" \
-        "{{ prefix }}/share" "{{ prefix }}/bin" "{{ prefix }}" || true
+    rm -f "$prefix/bin/{{ binary }}"
+    rm -f "$prefix/share/man/man1/wirelogd.1"
+    rm -f "$prefix/share/wirelogd/config.json"
+    rmdir --ignore-fail-on-non-empty "$prefix/share/wirelogd" \
+        "$prefix/share/man/man1" "$prefix/share/man" \
+        "$prefix/share" "$prefix/bin" "$prefix" || true

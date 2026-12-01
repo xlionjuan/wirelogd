@@ -81,13 +81,19 @@ func (p *e2eControlled) snapshotSucceeds(t *testing.T, s peerSnapshot) {
 	}
 }
 
-// audit parses the emitted stream and rejects any line that is not a
-// parseable audit record.
+// audit parses the emitted stream and holds it to the full JSON Lines
+// contract: every line a parseable audit record, none blank, no
+// oversized line, and the stream newline-terminated (review S1). The
+// controlled writer is synchronous, so its output is always a
+// completed stream.
 func (p *e2eControlled) audit(t *testing.T) e2eAudit {
 	t.Helper()
 	a := parseAuditStream(p.buf.Bytes())
 	if len(a.malformed) != 0 {
 		t.Fatalf("the pipeline emitted non-JSON-Lines output:\n%s", strings.Join(a.malformed, "\n"))
+	}
+	if a.blankLines != 0 || a.scannerErr != nil || a.unterminated {
+		t.Fatalf("the pipeline violated the JSON Lines stream contract:\n%s", a.describe())
 	}
 	return a
 }
@@ -295,9 +301,21 @@ func TestE2EControlledEdgeCases(t *testing.T) {
 			}
 		}
 
-		// The baseline advanced: a following gap beyond the threshold
-		// is measured from the last suppressed update and qualifies.
-		h3 := h0.Add(240*time.Second + 310*time.Second)
+		// A gap measured from the ORIGINAL baseline beyond the
+		// threshold but from the last suppressed handshake within it:
+		// only a baseline that advanced with every suppressed update
+		// can stay silent here — a baseline stuck at h0 would report
+		// this update (review BTH3 / S3).
+		hAdv := h0.Add(530 * time.Second) // 530 from h0 (> 300), 290 from the +240 rekey (< 300)
+		p.snapshotSucceeds(t, e2eCtlSnap(hAdv.Add(time.Second), e2eCtlObs(hAdv)))
+		if a := p.audit(t); a.total() != 0 {
+			t.Fatalf("the +530s update, 290s past the last suppressed rekey, must stay suppressed, got:\n%s", a.describe())
+		}
+
+		// The baseline advanced past the original and the suppressed
+		// +530s update alike: a following gap beyond the threshold,
+		// measured from that last update, qualifies.
+		h3 := h0.Add(530*time.Second + 310*time.Second)
 		o3 := h3.Add(time.Second)
 		p.snapshotSucceeds(t, e2eCtlSnap(o3, e2eCtlObs(h3)))
 

@@ -34,7 +34,10 @@ import (
 )
 
 // e2eAudit is the parsed form of one daemon stdout stream: every JSON
-// Lines record classified by its event key, in line order.
+// Lines record classified by its event key, in line order, plus the
+// stream-level findings the JSON Lines contract makes testable — blank
+// lines, scanner errors and a missing trailing newline are never valid
+// stream content (docs/audit-events.md).
 type e2eAudit struct {
 	order       []string
 	handshakes  []handshakeEventRecord
@@ -42,12 +45,23 @@ type e2eAudit struct {
 	interrupted []observationInterruptedRecord
 	resumed     []observationResumedRecord
 	malformed   []string
+	// blankLines counts lines that are empty after trimming.
+	blankLines int
+	// scannerErr holds the scanner's own error when a line exceeded the
+	// buffer limit, so a parse that stops silently is reported.
+	scannerErr error
+	// unterminated is true when the data ends without a newline: the
+	// final partial line may still be mid-write, so it is neither parsed
+	// nor counted. A completed stream must clear this flag to satisfy
+	// the newline-terminated contract.
+	unterminated bool
 }
 
-// total counts every line, malformed ones included: a caller comparing
-// it against the expected records checks parseability at the same time.
+// total counts every line, malformed and blank ones included: a caller
+// comparing it against the expected records checks parseability at the
+// same time.
 func (a e2eAudit) total() int {
-	return len(a.order) + len(a.malformed)
+	return len(a.order) + len(a.malformed) + a.blankLines
 }
 
 func (a e2eAudit) findHandshake(iface, peer string) (handshakeEventRecord, bool) {
@@ -82,15 +96,42 @@ func (a e2eAudit) describe() string {
 	for _, line := range a.malformed {
 		fmt.Fprintf(&b, "\n  MALFORMED %s", line)
 	}
+	if a.blankLines > 0 {
+		fmt.Fprintf(&b, "\n  BLANK LINES %d", a.blankLines)
+	}
+	if a.scannerErr != nil {
+		fmt.Fprintf(&b, "\n  SCANNER ERROR %v", a.scannerErr)
+	}
+	if a.unterminated {
+		fmt.Fprintf(&b, "\n  UNTERMINATED FINAL LINE")
+	}
 	return b.String()
 }
 
 // parseAuditStream parses one audit stream byte-for-byte: every line
-// must be one JSON object carrying an `event` key (docs/audit-events.md).
-// A line that does not parse, or carries an unknown event, is malformed.
+// must be one JSON object carrying an `event` key, newline-terminated
+// (docs/audit-events.md). A line that does not parse, or carries an
+// unknown event, is malformed; a blank line is counted as invalid
+// content; and the scanner's own error — a line over the buffer limit —
+// is surfaced instead of silently truncating the parse.
+//
+// A stream that does not end in a newline is flagged unterminated and
+// its final partial line is left unparsed: while the daemon is writing,
+// that line may still be mid-record. The completed-stream checks
+// (e2eControlled.audit, e2eDaemon.requireCompleteStream) reject the
+// flag; the polling helpers tolerate it.
 func parseAuditStream(data []byte) e2eAudit {
 	var out e2eAudit
-	scanner := bufio.NewScanner(bytes.NewReader(data))
+	terminated := data
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		out.unterminated = true
+		if idx := bytes.LastIndexByte(data, '\n'); idx >= 0 {
+			terminated = data[:idx+1]
+		} else {
+			terminated = nil
+		}
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(terminated))
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	classify := func(line string, into any) bool {
 		if err := json.Unmarshal([]byte(line), into); err != nil {
@@ -102,6 +143,7 @@ func parseAuditStream(data []byte) e2eAudit {
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
+			out.blankLines++
 			continue
 		}
 		var head struct {
@@ -140,8 +182,78 @@ func parseAuditStream(data []byte) e2eAudit {
 			out.malformed = append(out.malformed, line)
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		out.scannerErr = err
+	}
 	return out
 }
+
+// TestE2EAuditStreamParsing pins the JSON Lines contract checks the
+// harness relies on (review S1): blank lines, oversized lines and a
+// missing trailing newline are stream violations the parse must
+// surface, never content it silently accepts.
+func TestE2EAuditStreamParsing(t *testing.T) {
+	rec := newHandshakeEventRecord(handshakeEvent{
+		Interface:   "wgp",
+		PublicKey:   "peer-0",
+		Endpoint:    "192.0.2.10:51820",
+		AllowedIPs:  []string{"192.0.2.0/24"},
+		Reason:      reasonFirstObservedHandshake,
+		HandshakeAt: time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC),
+		ObservedAt:  time.Date(2025, 6, 1, 12, 0, 1, 0, time.UTC),
+	})
+	lineBytes, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal one handshake record: %v", err)
+	}
+	line := string(lineBytes)
+
+	t.Run("clean stream parses completely", func(t *testing.T) {
+		a := parseAuditStream([]byte(line + "\n" + line + "\n"))
+		if a.total() != 2 || len(a.handshakes) != 2 {
+			t.Fatalf("expected two clean records, got:\n%s", a.describe())
+		}
+		if a.blankLines != 0 || a.scannerErr != nil || a.unterminated {
+			t.Fatalf("a clean stream must carry no stream findings, got:\n%s", a.describe())
+		}
+	})
+
+	t.Run("blank lines are rejected", func(t *testing.T) {
+		a := parseAuditStream([]byte(line + "\n\n \n" + line + "\n"))
+		if a.blankLines != 2 {
+			t.Fatalf("expected the two blank lines to be reported, got:\n%s", a.describe())
+		}
+		if a.total() != 4 {
+			t.Fatalf("blank lines are stream content: total = %d, want 4:\n%s", a.total(), a.describe())
+		}
+	})
+
+	t.Run("a line over the buffer limit is reported", func(t *testing.T) {
+		a := parseAuditStream([]byte(line + "\n" + strings.Repeat("x", 2*1024*1024) + "\n"))
+		if a.scannerErr == nil {
+			t.Fatalf("expected the oversized line to surface the scanner error, got:\n%s", a.describe())
+		}
+		if len(a.handshakes) != 1 {
+			t.Fatalf("the record before the oversized line must still parse, got:\n%s", a.describe())
+		}
+	})
+
+	t.Run("a missing trailing newline leaves the stream unterminated", func(t *testing.T) {
+		a := parseAuditStream([]byte(line)) // no trailing newline
+		if !a.unterminated {
+			t.Fatal("a stream that does not end in a newline must be reported as unterminated")
+		}
+		if a.total() != 0 || len(a.handshakes) != 0 {
+			t.Fatalf("a partial final line is not a record yet, got:\n%s", a.describe())
+		}
+	})
+}
+
+// e2eRunnerNetnsEnv is the marker scripts/e2e/run-e2e.sh sets inside the
+// network namespace it created, so the guard below can confirm the
+// runner-established isolation when PID 1's own namespace cannot be
+// read for comparison (review T1).
+const e2eRunnerNetnsEnv = "E2E_ISOLATED_NETNS"
 
 // e2eSkipUnmet reports an unmet prerequisite: the scenario cannot run
 // in this environment, and the report says so instead of failing or
@@ -151,25 +263,52 @@ func e2eSkipUnmet(t *testing.T, format string, args ...any) {
 	t.Skipf("UNMET PREREQUISITE: %s", fmt.Sprintf(format, args...))
 }
 
+// e2eNestedUserNamespace reports whether this process runs in a user
+// namespace other than the initial one. The initial namespace maps the
+// whole uid range at offset zero; a nested one — what
+// `unshare --user --map-root-user` creates — maps a slice. The file is
+// always readable by the process itself, so it works exactly where
+// /proc/1/ns/net is not.
+func e2eNestedUserNamespace() bool {
+	data, err := os.ReadFile("/proc/self/uid_map")
+	if err != nil {
+		return false
+	}
+	fields := strings.Fields(string(data))
+	return !(len(fields) == 3 && fields[0] == "0" && fields[1] == "0" && fields[2] == "4294967295")
+}
+
 // e2eRequireKernelWireGuard gates the kernel scenario on one isolated
 // network namespace with live administration rights for kernel
 // WireGuard, and returns the wgctrl client used for the scenario's own
 // kernel evidence.
+//
+// Isolation is confirmed before any network change (review T1). When
+// PID 1's network namespace is readable, a dedicated namespace is one
+// whose link differs from it. When it is unreadable — the usual case
+// inside an unprivileged user namespace — comparison is impossible, so
+// the only accepted proof is the runner's marker set inside the
+// namespace it created, backed by the nested user namespace check.
+// Anything else refuses to run: there is no fallback to operating the
+// current namespace unconfirmed.
 func e2eRequireKernelWireGuard(t *testing.T) *wgctrl.Client {
 	t.Helper()
 
-	// Refuse to run in the initial (host) namespace: the scenario
-	// creates and deletes real interfaces, and that must stay inside a
-	// throwaway namespace. An unreadable /proc/1/ns/net (unprivileged
-	// user namespaces) cannot identify the initial namespace; the
-	// capability probe below still gates the scenario in that case.
 	selfNs, errSelf := os.Readlink("/proc/self/ns/net")
-	initNs, errInit := os.Readlink("/proc/1/ns/net")
 	if errSelf != nil {
 		e2eSkipUnmet(t, "cannot identify the current network namespace: %v", errSelf)
 	}
+	initNs, errInit := os.Readlink("/proc/1/ns/net")
 	if errInit == nil && selfNs == initNs {
 		e2eSkipUnmet(t, "this process runs in the initial network namespace; the kernel scenario needs a dedicated one — run it through `just test-e2e` (scripts/e2e/run-e2e.sh)")
+	}
+	if errInit != nil {
+		if os.Getenv(e2eRunnerNetnsEnv) != "1" {
+			e2eSkipUnmet(t, "cannot confirm this process runs in a dedicated network namespace (PID 1's is unreadable and the runner marker %s is unset) — run it through `just test-e2e` (scripts/e2e/run-e2e.sh)", e2eRunnerNetnsEnv)
+		}
+		if !e2eNestedUserNamespace() {
+			e2eSkipUnmet(t, "cannot confirm this process runs in a dedicated network namespace (no user namespace isolation) — run it through `just test-e2e` (scripts/e2e/run-e2e.sh)")
+		}
 	}
 
 	if _, err := exec.LookPath("ip"); err != nil {
@@ -181,20 +320,17 @@ func e2eRequireKernelWireGuard(t *testing.T) *wgctrl.Client {
 		e2eSkipUnmet(t, "cannot open a kernel WireGuard control client: %v", err)
 	}
 
-	// Capability probe: create and delete one scratch interface. A
-	// leftover probe from an interrupted run is the one recoverable
-	// case; everything else is an unmet prerequisite.
+	// Capability probe: create and delete one scratch interface. The
+	// name may already be in use — a failed add never deletes an
+	// interface this run did not create, which could be anything else
+	// carrying the probe name (review T1); the message says how to clear
+	// a leftover from an interrupted run instead.
 	const probe = "wge2eprobe"
 	if err := runIP(t, "link", "add", probe, "type", "wireguard"); err != nil {
-		if delErr := runIP(t, "link", "del", probe); delErr != nil {
-			_ = c.Close()
-			e2eSkipUnmet(t, "cannot create a kernel WireGuard interface in this network namespace (CAP_NET_ADMIN or the WireGuard kernel module unavailable): %v — run through `just test-e2e`", err)
-		}
-		if err := runIP(t, "link", "add", probe, "type", "wireguard"); err != nil {
-			_ = c.Close()
-			e2eSkipUnmet(t, "cannot create a kernel WireGuard interface in this network namespace: %v — run through `just test-e2e`", err)
-		}
+		_ = c.Close()
+		e2eSkipUnmet(t, "cannot create the probe interface %s in this network namespace (CAP_NET_ADMIN or the WireGuard kernel module unavailable, or the name is already in use — remove a leftover from an interrupted run): %v — run through `just test-e2e`", probe, err)
 	}
+	t.Cleanup(func() { _ = runIP(t, "link", "del", probe) })
 	if err := runIP(t, "link", "del", probe); err != nil {
 		_ = c.Close()
 		t.Fatalf("delete the probe interface %s: %v", probe, err)
@@ -271,6 +407,14 @@ func e2eNewPair(t *testing.T, leftName, rightName, leftAddr, rightAddr string, l
 // sends empty keepalives — no application payload is ever needed (#27).
 func e2eSetupPair(t *testing.T, c *wgctrl.Client, pair e2ePair, keepalive time.Duration) {
 	t.Helper()
+	if err := e2eCreatePair(t, c, pair, keepalive); err != nil {
+		t.Fatalf("set up the WireGuard pair %s/%s: %v", pair.left.name, pair.right.name, err)
+	}
+}
+
+// e2eCreatePair is the error-returning core of e2eSetupPair, so a
+// partial creation is observable by the caller instead of a fatal.
+func e2eCreatePair(t *testing.T, c *wgctrl.Client, pair e2ePair, keepalive time.Duration) error {
 	sides := []struct {
 		side, other e2ePeerIface
 	}{
@@ -280,15 +424,16 @@ func e2eSetupPair(t *testing.T, c *wgctrl.Client, pair e2ePair, keepalive time.D
 
 	for _, s := range sides {
 		if err := runIP(t, "link", "add", s.side.name, "type", "wireguard"); err != nil {
-			t.Fatalf("create the WireGuard interface %s: %v", s.side.name, err)
+			return fmt.Errorf("create the WireGuard interface %s: %w", s.side.name, err)
 		}
+		// Each successful link add owns its cleanup the moment it
+		// happens, so a failure on the second interface cannot leave
+		// the first one behind (review T4). The namespace disappears
+		// with the run anyway; the explicit deletes keep an accidental
+		// re-run inside one namespace clean.
+		name := s.side.name
+		t.Cleanup(func() { _ = runIP(t, "link", "del", name) })
 	}
-	// The namespace disappears with the run, but delete the interfaces
-	// explicitly so an accidental re-run inside one namespace stays clean.
-	t.Cleanup(func() {
-		_ = runIP(t, "link", "del", pair.left.name)
-		_ = runIP(t, "link", "del", pair.right.name)
-	})
 
 	for _, s := range sides {
 		var ka *time.Duration
@@ -307,13 +452,13 @@ func e2eSetupPair(t *testing.T, c *wgctrl.Client, pair e2ePair, keepalive time.D
 			}},
 		}
 		if err := c.ConfigureDevice(s.side.name, cfg); err != nil {
-			t.Fatalf("configure the WireGuard interface %s: %v", s.side.name, err)
+			return fmt.Errorf("configure the WireGuard interface %s: %w", s.side.name, err)
 		}
 	}
 
 	for _, s := range sides {
 		if err := runIP(t, "link", "set", s.side.name, "up"); err != nil {
-			t.Fatalf("bring up %s: %v", s.side.name, err)
+			return fmt.Errorf("bring up %s: %w", s.side.name, err)
 		}
 		// Only the left side gets an address and the route to the
 		// right side's tunnel address; the right side stays up without
@@ -321,13 +466,14 @@ func e2eSetupPair(t *testing.T, c *wgctrl.Client, pair e2ePair, keepalive time.D
 		// destination as local.
 		if s.side == pair.left {
 			if err := runIP(t, "address", "add", s.side.addr+"/32", "dev", s.side.name); err != nil {
-				t.Fatalf("address %s/32 on %s: %v", s.side.addr, s.side.name, err)
+				return fmt.Errorf("address %s/32 on %s: %w", s.side.addr, s.side.name, err)
 			}
 			if err := runIP(t, "route", "add", s.other.addr+"/32", "dev", s.side.name); err != nil {
-				t.Fatalf("route %s/32 via %s: %v", s.other.addr, s.side.name, err)
+				return fmt.Errorf("route %s/32 via %s: %w", s.other.addr, s.side.name, err)
 			}
 		}
 	}
+	return nil
 }
 
 func e2eLoopbackEndpoint(port uint16) *net.UDPAddr {
@@ -375,6 +521,38 @@ func e2eSendDatagram(t *testing.T, dst string) {
 	}
 }
 
+// e2eFindObs returns one observation from a debug snapshot dump.
+func e2eFindObs(peers []peerObservation, iface, pub string) (peerObservation, bool) {
+	for _, p := range peers {
+		if p.Interface == iface && p.PublicKey == pub {
+			return p, true
+		}
+	}
+	return peerObservation{}, false
+}
+
+// e2eAwaitRekey pumps one pair with datagrams until the kernel completes
+// a new handshake on both sides, and returns the new handshake times:
+// the readable new timestamps an established baseline either suppresses
+// or reports (review S2). Under traffic the kernel rekeys roughly every
+// two minutes, so the caller's timeout must budget for that.
+func e2eAwaitRekey(t *testing.T, c *wgctrl.Client, pair e2ePair, sinceLeft, sinceRight time.Time, timeout time.Duration) (time.Time, time.Time) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		nowLeft := e2eKernelHandshake(t, c, pair.left.name, pair.right.publicKey)
+		nowRight := e2eKernelHandshake(t, c, pair.right.name, pair.left.publicKey)
+		if nowLeft.After(sinceLeft) && nowRight.After(sinceRight) {
+			return nowLeft, nowRight
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("no new kernel handshake on %s/%s within %s — the routine rekey never happened", pair.left.name, pair.right.name, timeout)
+		}
+		e2eSendDatagram(t, net.JoinHostPort(pair.right.addr, "51820"))
+		time.Sleep(5 * time.Second)
+	}
+}
+
 // e2eDaemon is one run of the daemon under test: stdout is the pure
 // audit JSON Lines stream, the general log goes to a file through
 // -log-destination, and stderr carries write-failure reports.
@@ -388,7 +566,9 @@ type e2eDaemon struct {
 }
 
 // startE2EDaemon starts one daemon polling every second with the
-// default 300-second suppression threshold. extraArgs can override
+// default 300-second suppression threshold. Debug logging is always on:
+// the peers dump of every successful poll is the evidence
+// expectNoRecords waits for (review S2). extraArgs can override
 // configuration for a specific phase.
 func startE2EDaemon(t *testing.T, dir, tag string, extraArgs ...string) *e2eDaemon {
 	t.Helper()
@@ -409,9 +589,14 @@ func startE2EDaemon(t *testing.T, dir, tag string, extraArgs ...string) *e2eDaem
 	}
 	d.stdout, d.stderr = stdout, stderr
 
-	args := append([]string{"-refresh", "1", "-log-destination", d.generalLog}, extraArgs...)
+	args := append([]string{"-refresh", "1", "-debug", "-log-destination", d.generalLog}, extraArgs...)
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
+	// The daemon must not outlive the test process (review T4): the
+	// parent-death signal kills it even when the process is torn down
+	// without running cleanups — a test timeout, a hard kill — so it
+	// can never keep holding the namespace on its own.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
 		_ = stderr.Close()
@@ -482,11 +667,63 @@ func (d *e2eDaemon) waitAudit(t *testing.T, timeout time.Duration, cond func(e2e
 	}
 }
 
-// expectNoRecords asserts the stream stayed empty over the whole
-// window: whatever the daemon observed in it was not worth an audit
-// record, and no query failed either.
-func (d *e2eDaemon) expectNoRecords(t *testing.T, window time.Duration, context string) {
+// lastDebugPeers returns the peers of the most recent debug snapshot in
+// the daemon's general log: with -debug the daemon marshals the peers
+// of every successful poll into one log line, so the last such line is
+// the newest state the daemon actually read.
+func (d *e2eDaemon) lastDebugPeers() ([]peerObservation, bool) {
+	data, err := os.ReadFile(d.generalLog)
+	if err != nil {
+		return nil, false
+	}
+	var peers []peerObservation
+	found := false
+	for _, line := range strings.Split(string(data), "\n") {
+		var entry struct {
+			Peers string `json:"peers"`
+		}
+		if json.Unmarshal([]byte(line), &entry) != nil || entry.Peers == "" {
+			continue
+		}
+		var parsed []peerObservation
+		if json.Unmarshal([]byte(entry.Peers), &parsed) != nil {
+			continue
+		}
+		peers, found = parsed, true
+	}
+	if !found {
+		return nil, false
+	}
+	return peers, true
+}
+
+// waitDebugSnapshot waits until one successful daemon poll read a state
+// the evidence condition accepts, and fails with the daemon's own logs
+// when it never does. This is the synchronization that separates
+// "observed and not worth reporting" from "never looked" (review S2).
+func (d *e2eDaemon) waitDebugSnapshot(t *testing.T, timeout time.Duration, evidence func([]peerObservation) bool, context string) {
 	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if peers, ok := d.lastDebugPeers(); ok && evidence(peers) {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("%s: the daemon's debug snapshot did not show the expected state within %s%s", context, timeout, d.diagnosticsTail())
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// expectNoRecords asserts the stream holds no audit record across the
+// window — and that the silence means something. It first waits for
+// evidence that the daemon successfully queried the expected state (the
+// debug snapshot condition proves the state was read, not that nothing
+// happened), then watches the stream for the rest of the window: no
+// record, no failed query, no invalid output (review S2).
+func (d *e2eDaemon) expectNoRecords(t *testing.T, window time.Duration, evidence func([]peerObservation) bool, context string) {
+	t.Helper()
+	d.waitDebugSnapshot(t, 15*time.Second, evidence, context)
 	time.Sleep(window)
 	a, err := d.readAudit()
 	if err != nil {
@@ -494,6 +731,22 @@ func (d *e2eDaemon) expectNoRecords(t *testing.T, window time.Duration, context 
 	}
 	if a.total() != 0 {
 		t.Fatalf("%s: expected no audit records within %s, got:\n%s%s", context, window, a.describe(), d.diagnosticsTail())
+	}
+}
+
+// requireCompleteStream asserts the audit stream of a stopped daemon
+// against the JSON Lines contract in full: every line parsed, none
+// blank, no oversized line, the last byte a newline (review S1). Call
+// it only once the daemon has stopped — a stream still being written
+// may legitimately end mid-line.
+func (d *e2eDaemon) requireCompleteStream(t *testing.T, context string) {
+	t.Helper()
+	a, err := d.readAudit()
+	if err != nil {
+		t.Fatalf("%s: read the audit stream: %v", context, err)
+	}
+	if len(a.malformed) != 0 || a.blankLines != 0 || a.scannerErr != nil || a.unterminated {
+		t.Fatalf("%s: the audit stream violates the JSON Lines contract, got:\n%s%s", context, a.describe(), d.diagnosticsTail())
 	}
 }
 

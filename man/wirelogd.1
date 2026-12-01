@@ -87,8 +87,9 @@ nanoseconds.
 live configuration file read by the shipped systemd unit. Created only
 when absent and never overwritten, so re-installing or upgrading
 preserves it; an installation from the old layout, whose live
-configuration was /etc/wirelogd/config.json, has that file adopted in
-place on upgrade, keeping its own permissions and ownership
+configuration was /etc/wirelogd/config.json, has that file copied to the
+new path when absent, keeping its permissions and ownership. On Debian
+upgrade the old file is staged before unpack removes the old path
 
 .PP
 /usr/share/wirelogd/config.json
@@ -99,13 +100,16 @@ the live configuration on first install when no live file exists
 .SH SIGNALS
 .PP
 Once #24 is integrated, SIGINT and SIGTERM stop scheduling and let the
-daemon shut down, releasing its resources. A stop signal stops the next
+daemon shut down, releasing its resources. While the general log destination
+is still opening, either signal can exit with status 0 before any daemon
+records are written. After the open completes, a stop signal stops the next
 round from being scheduled; the query already in flight is waited for (the
 WireGuard query cannot be cancelled and the polling loop sets no timeout on
-it), and that round's records are written before the log destination is
+it), and that round's records are attempted before the log destination is
 closed. A genuinely stuck kernel dump would delay shutdown until it returns.
-An audit write blocked by a full stdout pipe also delays shutdown until the
-write returns.
+Blocked audit writes, synchronous general log writes, and stderr diagnostics
+can also delay shutdown until they return. Audit write errors are reported
+on stderr on a best-effort basis.
 
 .SH ENVIRONMENT
 .PP
@@ -128,9 +132,11 @@ ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/wirelogd.json (a source
 install renders the chosen prefix into ExecStart), and it removes NLDEBUG
 from the service environment with UnsetEnvironment=NLDEBUG. The daemon's
 stdout JSON Lines arrive in the journal; journalctl -u wirelogd.service
--f -o cat streams each record as one line, and -o cat can surface the
-unit's other messages too, so an audit consumer should skip lines it
-cannot parse and select records by their event and schema_version keys.
+-f -o cat prints each journal message on a line. Journald's LineMax=
+(default 48 KiB) can split a long stdout record across messages; skipping
+unparseable fragments can lose audit records. Configure the limit and
+collection strategy for the largest expected records. The unit's other
+messages can appear too; select records by event and schema_version.
 Retention, rotation, indexing, forwarding and access control belong to
 the deployment environment.
 

@@ -33,9 +33,11 @@ exercise every field rather than captured from a live run:
 Wirelogd polls the kernel on a `-refresh`-second cadence (default 5): one
 query-and-process round runs at a time, and every round, successful or
 failed, is followed by one full wait of the refresh interval before the next
-(#24). Each round reads one snapshot of every Linux kernel WireGuard
-interface in the daemon's network namespace, and each peer appears with its
-latest completed handshake time at full precision.
+(#24). Each round queries the Linux kernel WireGuard interfaces in the
+daemon's network namespace and uses the returned peers' latest completed
+handshake times at full precision. A truncated Netlink dump that terminates
+without a reported error can be accepted as a successful snapshot, omitting
+peers without an interruption record; completeness is not guaranteed.
 
 - **Startup baseline.** The first successful snapshot establishes the
   baselines and emits no handshake events, including when it is empty; a
@@ -62,7 +64,8 @@ latest completed handshake time at full precision.
   record and keeps every peer's state. The first successful snapshot
   afterwards writes `observation_resumed`, and the handshake records from
   that snapshot carry `after_observation_gap: true`, because handshakes
-  during the outage may have been coalesced or missed.
+  during the outage may have been coalesced or missed. This flag only
+  reflects detected query failures, not an unreported truncated dump.
 - **What a record does not say.** The kernel does not report who initiated
   a handshake, so the direction of a recorded handshake is unknown. There
   is no disconnect moment either: the absence of further records after a
@@ -77,13 +80,16 @@ latest completed handshake time at full precision.
   When the peer reappears, a valid handshake already present in that
   snapshot is reported as a first observation, and later handshakes follow
   the suppression rule again.
-- **Shutdown (once #24 is integrated).** SIGINT and SIGTERM stop scheduling:
-  no further round is started, the query already in flight is waited for —
+- **Shutdown (once #24 is integrated).** While the general log destination
+  is still opening, SIGINT or SIGTERM can exit with status 0 before any
+  daemon records are written. After it opens, SIGINT and SIGTERM stop
+  scheduling: no further round is started, the query already in flight is waited for —
   the WireGuard query cannot be cancelled and the loop sets no timeout on it —
-  and that round's records are written before the daemon releases its
+  and that round's records are attempted before the daemon releases its
   resources. A genuinely stuck kernel dump would delay shutdown until it
-  returns. An audit write blocked by a full stdout pipe also delays shutdown
-  until the write returns.
+  returns. A blocked audit write, synchronous general log write, or stderr
+  diagnostic can also delay shutdown until it returns; failed audit writes
+  are reported on stderr on a best-effort basis.
 
 ## Usage
 
@@ -163,6 +169,11 @@ The supported `/usr` prefix overlaps the Debian package's executable,
 manual page and sample configuration paths. Installing there can overwrite
 package-managed files, and uninstalling with that prefix removes them;
 avoid it when the Debian package is installed.
+
+All source prefixes also install `/etc/systemd/system/wirelogd.service`,
+which takes precedence over the Debian package's unit of the same name.
+Source uninstall removes that unit and, when systemd is running, attempts
+to stop and disable the shared service even if the package remains installed.
 
 The recipe installs the built executable, the manual page, the sample
 configuration and the systemd unit, creates the `wirelogd` system
@@ -311,8 +322,11 @@ both are rejected before the daemon starts monitoring.
   log to syslog or a file path, and select records by their `event` key
   (see `docs/audit-events.md`).
 - Under systemd the daemon's stdout JSON Lines arrive in the journal.
-  `journalctl -u wirelogd.service -f -o cat` streams each record as one
-  line. `-o cat` prints each journal message's text and `-u` selects every
+  `journalctl -u wirelogd.service -f -o cat` prints each journal message's
+  text as a line, but journald's `LineMax=` can split a long stdout record
+  across messages (default 48 KiB). Such fragments may not parse as JSON;
+  skipping them can lose audit records. Configure the limit and collection
+  strategy for the largest expected records. `-u` selects every
   message of the unit, so general log lines (under the default shared
   stdout), stderr diagnostics and systemd's own service messages can
   appear too: an audit consumer should skip lines it cannot parse and

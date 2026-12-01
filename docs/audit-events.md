@@ -34,9 +34,9 @@ One handshake worth auditing.
 | `peer_public_key` | Peer public key in base64. |
 | `handshake_at` | The kernel's handshake timestamp at full precision. |
 | `observed_at` | When the snapshot reporting the handshake was taken. |
-| `endpoint_observed` | The peer's endpoint at observation time, UDP address form (IPv6 stays bracketed). Omitted when the peer has no endpoint. |
+| `endpoint_observed` | The peer's endpoint at observation time, UDP address form (IPv6 stays bracketed). Omitted when the peer has no endpoint. The wgctrl-go Linux parser drops the zone of IPv6 link-local endpoints. |
 | `allowed_ips` | The peer's allowed networks as complete CIDR strings, prefix length included. Omitted when the peer has none. |
-| `after_observation_gap` | `true` when failed queries happened between the previous successful snapshot and this one. Omitted when false. |
+| `after_observation_gap` | `true` when detected query failures happened between the previous successful snapshot and this one. Omitted when false; an unreported truncated dump does not set it. |
 
 An absent `endpoint_observed` or `allowed_ips` means the peer had no
 endpoint or no allowed networks at observation time; it is not an
@@ -185,7 +185,10 @@ pipe with a live reader behaves differently: the write blocks until
 the consumer drains the pipe, no error is returned and nothing is
 reported, and the daemon then waits on that write. Once #24's orderly
 shutdown is integrated, a stop signal also waits for the blocked audit
-write to return. Consumers should keep draining stdout.
+write to return. Synchronous general log writes and stderr diagnostics can
+block shutdown too. While the general log destination is still opening,
+SIGINT or SIGTERM can instead exit with status 0 before daemon records are
+written. Consumers should keep draining stdout and other output destinations.
 
 ## Destinations and modes
 
@@ -221,9 +224,11 @@ write to return. Consumers should keep draining stdout.
   journal message's text, one message per line; `-u` selects every message
   of the unit, so general log lines (under the default shared stdout),
   stderr diagnostics and systemd's own service messages can appear too.
-  An audit consumer should skip lines it cannot parse and select records
-  by their `event` and `schema_version` keys. The journal's own retention
-  and rate limits are configured in journald.conf.
+  Journald's `LineMax=` can split a long stdout record across messages
+  (default 48 KiB); skipping unparseable fragments can lose an audit record.
+  Configure the limit and collection strategy for the largest expected
+  records. Select records by their `event` and `schema_version` keys. The
+  journal's retention and rate limits are configured in journald.conf.
 - Retention, rotation, indexing, forwarding and access control are owned
   by the deployment environment (journald, rsyslog or a log shipper).
   Wirelogd does not rotate, index or forward anything.
@@ -260,13 +265,16 @@ The first release replaces that output (#23):
 - Peer activity is now `peer_handshake_observed` records with the audit
   fields at the top level. There is no `state` field:
   classification moved to `reason`. A peer observed for the first
-  time reports `first_observed_handshake`, and a handshake that
+  time with a valid handshake, or an already tracked peer changing from an
+  empty handshake to a valid one (including after a reset), reports
+  `first_observed_handshake`, and a handshake that
   follows a gap longer than the suppression threshold reports
   `after_handshake_gap`. The first snapshot after startup only
   establishes the baselines, so a handshake already visible there
-  produces no record; routine rekeys within the threshold are
-  likewise suppressed without one. Inactivity transitions are no
-  longer inferred: the last recorded `handshake_at` is the last
+  produces no handshake event. The baseline can still produce a future
+  timestamp anomaly or an observation-resumed diagnostic after failures;
+  routine rekeys within the threshold are likewise suppressed. Inactivity
+  transitions are no longer inferred: the last recorded `handshake_at` is the last
   handshake that met the audit conditions and was written, not the
   peer's latest handshake.
 - Field mapping: `peer.interface` maps to `interface`;

@@ -39,23 +39,59 @@ Usage of ./build/wirelogd-darwin-arm64:
 
 ### Sources
 
+Build the binary first, then run the install recipe as root:
+
 ```
-$ git clone <repo-url> <dest-path>
-$ cd <dest-path>
 $ just build
-$ sudo install -Dm755 wirelogd /usr/local/bin/wirelogd
-$ sudo install -Dm644 man/wirelogd.1 /usr/local/share/man/man1/wirelogd.1
-$ sudo install -Dm644 contrib/config.json /usr/local/share/wirelogd/config.json
-$ sudo install -Dm644 contrib/wirelogd.service /usr/local/share/wirelogd/wirelogd.service
-$ sudo sed -i -e 's|/usr|/usr/local|g' /usr/local/share/wirelogd/wirelogd.service
-$ sudo mkdir -p /etc/wirelogd
-$ sudo cp /usr/local/share/wirelogd/config.json /etc/wirelogd
-$ sudo cp /usr/local/share/wirelogd/wirelogd.service /etc/systemd/system/
-$ sudo useradd --home-dir /var/run/wirelogd --shell /usr/sbin/nologin --system --user-group wirelogd
-$ sudo setfacl -m u:wirelogd:rX,g:wirelogd:rX /etc/wireguard
-$ sudo systemctl daemon-reload
-$ sudo systemctl enable --now wirelogd.service
+$ sudo just install          # default prefix: /usr/local
+$ sudo just install /usr     # the prefix is positional; any prefix works
 ```
+
+The recipe installs the built executable, the manual page, the sample
+configuration and the systemd unit, creates the `wirelogd` system account
+when missing, bootstraps the live configuration, and enables and starts
+the service:
+
+| Artifact | Path (default prefix) |
+| --- | --- |
+| executable | `/usr/local/bin/wirelogd` |
+| manual page | `/usr/local/share/man/man1/wirelogd.1` |
+| sample configuration | `/usr/local/share/wirelogd/config.json` |
+| systemd unit | `/etc/systemd/system/wirelogd.service` |
+
+The unit always goes to `/etc/systemd/system`, which every systemd searches
+independently of the prefix; its `ExecStart` is rendered for the chosen
+prefix, and the other artifacts move with it.
+
+The live configuration is `/etc/wirelogd/wirelogd.json`. It is created from
+the sample only when absent and never overwritten, so re-installing or
+upgrading preserves local configuration. The sample itself is refreshed on
+re-install, so new defaults stay visible.
+
+`just uninstall` stops and disables the service and removes the installed
+files. It preserves the service account and the live configuration.
+
+### Debian package
+
+The Debian package ships the executable to `/usr/bin/wirelogd`, the unit to
+`/lib/systemd/system/wirelogd.service`, the manual page to
+`/usr/share/man/man1/wirelogd.1` and the sample configuration to
+`/etc/wirelogd/config.json`. The post-install script creates the `wirelogd`
+system account and bootstraps `/etc/wirelogd/wirelogd.json` from the sample
+on first install, then enables and starts the service. On upgrades the
+sample is refreshed, the live configuration is preserved, and a running
+service is restarted; a stopped or disabled service is left as it is.
+
+Neither installation path requires `/etc/wireguard`, `setfacl` or a
+sudoers rule: the daemon queries the kernel over Netlink as the dedicated
+`wirelogd` account, and the unit grants it exactly `CAP_NET_ADMIN` through
+ambient capabilities.
+
+> **Never set `NLDEBUG` for a production service.** A non-empty `NLDEBUG`
+> turns on raw Netlink debug logging that dumps WireGuard key material to
+> stderr. The unit keeps `NLDEBUG` out of the service environment
+> (`UnsetEnvironment=NLDEBUG`), so the journal never receives raw Netlink
+> traffic.
 
 ## Configuration
 

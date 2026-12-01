@@ -40,3 +40,30 @@ separate entry point for privileged integration tests.
 
 `format` is the mutating counterpart of `fmt-check` (run it locally, never
 in verification), and `clean` removes the built binary.
+
+## Installation materials
+
+`install` and `uninstall` are deployment recipes: they need a Linux system
+with root, they are not part of `just verify`, and CI does not run them.
+Verify installation-layer changes (the contrib scripts, the systemd unit,
+the recipes themselves) on the narrowest surface that changed:
+
+- `shellcheck contrib/postinstall-deb.sh`, plus a POSIX shell syntax check
+  (`dash -n`) over the postinst and the `install`/`uninstall` shebang
+  scripts.
+- `systemd-analyze verify` on the unit as installed (after
+  `just install`, or inside the package test container).
+- Exercise the Debian package in a disposable container with the layout
+  `.goreleaser.yml` produces (executable in `/usr/bin`, unit in
+  `/lib/systemd/system`, sample in `/etc/wirelogd/config.json`, postinst
+  from contrib): install on a clean system without `/etc/wireguard`,
+  `setfacl` or a pre-existing `wirelogd` account, then upgrade over it
+  with a modified `/etc/wirelogd/wirelogd.json` and confirm the live
+  configuration survives while the packaged sample refreshes.
+- With systemd running in the container, confirm the service starts as
+  the `wirelogd` account, keeps `CAP_NET_ADMIN` (ambient), runs without
+  `NLDEBUG` in its environment (including when a drop-in sets it),
+  delivers stdout JSON Lines to the journal, and stops cleanly on
+  `systemctl stop`.
+- Kernel-level behavior — a real WireGuard interface, key material,
+  multipart dumps — is #27 and stays out of scope here.

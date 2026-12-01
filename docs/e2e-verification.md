@@ -22,19 +22,21 @@ and runs the prebuilt test binary inside it:
 | ---- | ------- | ---------------- |
 | Already privileged | `unshare --net` | CI jobs, root shells |
 | Unprivileged user namespaces | `unshare --user --map-root-user --net` | Most modern Linux desktops; kernel WireGuard accepts administration from the user namespace that owns the network namespace |
-| Passwordless sudo | `sudo unshare --net` | CI runners |
+| Passwordless sudo | `sudo -n unshare --net` | CI runners |
 | None of these | — | The script prints `E2E REPORT: UNMET PREREQUISITE`, runs only the controlled-snapshot suite, and exits 77 |
 
-Inside the namespace it creates, the runner exports
-`E2E_ISOLATED_NETNS=1`. The kernel scenario confirms isolation before
-touching any interface: when PID 1's network namespace is readable, a
-dedicated namespace is one whose link differs from it; when it is
-unreadable — the usual case inside an unprivileged user namespace —
-the marker, set only by the runner inside the namespace it created,
-is the accepted proof, backed by a nested-user-namespace check.
-Anything else refuses to run instead of operating the current
-namespace, so a direct `go test -tags=e2e` outside the runner can
-never touch host interfaces either.
+After `unshare` succeeds, a trusted shell helper in the new namespace
+opens `/proc/thread-self/ns/net` and passes its open descriptor to the
+test binary as `E2E_NETNS_FD`. Before any `ip` operation, the kernel
+scenario verifies that the descriptor is a network namespace and its
+device and inode match the current thread's network namespace. Missing,
+invalid or mismatched descriptors fail closed. The sudo path uses
+`sudo -n` before unshare, and opens the descriptor only afterwards.
+
+This is protection against accidental misuse, not a security boundary:
+a malicious same-privilege actor controlling the launcher or descriptor
+can supply the current namespace and defeat the check. Run only through
+the trusted runner and do not fabricate the descriptor for direct tests.
 
 Every outcome reaches one classification. A build failure, an unshare
 that cannot start the namespace at suite time, or a failing suite
@@ -172,7 +174,9 @@ run: no named namespace is registered, nothing leaks to the host. On
 the Go side, every successful `ip link add` registers its own
 `t.Cleanup` the moment it happens, so a pair whose second interface
 cannot be created still removes the first, and a failed probe add
-never deletes an interface the run did not create. The daemon is
+never deletes an interface the run did not create. A successfully
+deleted probe disarms its teardown; a failed deletion is retried at
+teardown. The daemon is
 stopped through `t.Cleanup` — SIGTERM, then a kill once a timeout
 passes — and it carries a parent-death signal, so it cannot outlive
 the test process even when the process is torn down without running

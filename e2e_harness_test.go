@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -141,8 +142,8 @@ func parseAuditStream(data []byte) e2eAudit {
 		return true
 	}
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := scanner.Text()
+		if strings.TrimSpace(line) == "" {
 			out.blankLines++
 			continue
 		}
@@ -218,6 +219,15 @@ func TestE2EAuditStreamParsing(t *testing.T) {
 		}
 	})
 
+	t.Run("non-JSON whitespace around an object is rejected", func(t *testing.T) {
+		for _, raw := range []string{"\u00a0" + line, line + "\u00a0", "\u2003" + line} {
+			a := parseAuditStream([]byte(raw + "\n"))
+			if len(a.malformed) != 1 || len(a.handshakes) != 0 {
+				t.Errorf("invalid JSON line %q was accepted: %s", raw, a.describe())
+			}
+		}
+	})
+
 	t.Run("blank lines are rejected", func(t *testing.T) {
 		a := parseAuditStream([]byte(line + "\n\n \n" + line + "\n"))
 		if a.blankLines != 2 {
@@ -249,11 +259,61 @@ func TestE2EAuditStreamParsing(t *testing.T) {
 	})
 }
 
-// e2eRunnerNetnsEnv is the marker scripts/e2e/run-e2e.sh sets inside the
-// network namespace it created, so the guard below can confirm the
-// runner-established isolation when PID 1's own namespace cannot be
-// read for comparison (review T1).
-const e2eRunnerNetnsEnv = "E2E_ISOLATED_NETNS"
+const e2eRunnerNetnsEnv = "E2E_NETNS_FD"
+
+// e2eSameNetns compares kernel namespace identities, not pathname strings.
+func e2eSameNetns(a, b syscall.Stat_t) bool {
+	return a.Dev == b.Dev && a.Ino == b.Ino
+}
+
+// e2eCheckNetnsFD verifies the runner's inherited namespace descriptor.
+// NS_GET_NSTYPE rejects ordinary files and non-network namespace descriptors.
+func e2eCheckNetnsFD(value string) error {
+	fd, err := strconv.Atoi(value)
+	if err != nil || fd < 3 {
+		return fmt.Errorf("missing or invalid %s", e2eRunnerNetnsEnv)
+	}
+	const nsGetNSType = 0xb703
+	kind, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), nsGetNSType, 0)
+	if errno != 0 || kind != syscall.CLONE_NEWNET {
+		return fmt.Errorf("descriptor is not a network namespace: type=%#x error=%v", kind, errno)
+	}
+	var provided, current syscall.Stat_t
+	if err := syscall.Fstat(fd, &provided); err != nil {
+		return fmt.Errorf("stat supplied namespace: %w", err)
+	}
+	f, err := os.Open("/proc/thread-self/ns/net")
+	if err != nil {
+		return fmt.Errorf("open current network namespace: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Fstat(int(f.Fd()), &current); err != nil {
+		return fmt.Errorf("stat current namespace: %w", err)
+	}
+	if !e2eSameNetns(provided, current) {
+		return fmt.Errorf("supplied network namespace does not match current namespace")
+	}
+	return nil
+}
+
+// e2eProbe schedules cleanup only after a successful add, and disarms it
+// after a successful immediate delete. A failed delete is retried at teardown.
+func e2eProbe(run func(string) error, cleanup func(func())) (bool, error) {
+	if err := run("add"); err != nil {
+		return false, err
+	}
+	owned := true
+	cleanup(func() {
+		if owned {
+			_ = run("del")
+		}
+	})
+	if err := run("del"); err != nil {
+		return true, err
+	}
+	owned = false
+	return true, nil
+}
 
 // e2eSkipUnmet reports an unmet prerequisite: the scenario cannot run
 // in this environment, and the report says so instead of failing or
@@ -263,52 +323,18 @@ func e2eSkipUnmet(t *testing.T, format string, args ...any) {
 	t.Skipf("UNMET PREREQUISITE: %s", fmt.Sprintf(format, args...))
 }
 
-// e2eNestedUserNamespace reports whether this process runs in a user
-// namespace other than the initial one. The initial namespace maps the
-// whole uid range at offset zero; a nested one — what
-// `unshare --user --map-root-user` creates — maps a slice. The file is
-// always readable by the process itself, so it works exactly where
-// /proc/1/ns/net is not.
-func e2eNestedUserNamespace() bool {
-	data, err := os.ReadFile("/proc/self/uid_map")
-	if err != nil {
-		return false
-	}
-	fields := strings.Fields(string(data))
-	return !(len(fields) == 3 && fields[0] == "0" && fields[1] == "0" && fields[2] == "4294967295")
-}
-
 // e2eRequireKernelWireGuard gates the kernel scenario on one isolated
 // network namespace with live administration rights for kernel
 // WireGuard, and returns the wgctrl client used for the scenario's own
 // kernel evidence.
 //
-// Isolation is confirmed before any network change (review T1). When
-// PID 1's network namespace is readable, a dedicated namespace is one
-// whose link differs from it. When it is unreadable — the usual case
-// inside an unprivileged user namespace — comparison is impossible, so
-// the only accepted proof is the runner's marker set inside the
-// namespace it created, backed by the nested user namespace check.
-// Anything else refuses to run: there is no fallback to operating the
-// current namespace unconfirmed.
+// The runner's inherited namespace descriptor must match the current
+// namespace before any network operation (review T1).
 func e2eRequireKernelWireGuard(t *testing.T) *wgctrl.Client {
 	t.Helper()
 
-	selfNs, errSelf := os.Readlink("/proc/self/ns/net")
-	if errSelf != nil {
-		e2eSkipUnmet(t, "cannot identify the current network namespace: %v", errSelf)
-	}
-	initNs, errInit := os.Readlink("/proc/1/ns/net")
-	if errInit == nil && selfNs == initNs {
-		e2eSkipUnmet(t, "this process runs in the initial network namespace; the kernel scenario needs a dedicated one — run it through `just test-e2e` (scripts/e2e/run-e2e.sh)")
-	}
-	if errInit != nil {
-		if os.Getenv(e2eRunnerNetnsEnv) != "1" {
-			e2eSkipUnmet(t, "cannot confirm this process runs in a dedicated network namespace (PID 1's is unreadable and the runner marker %s is unset) — run it through `just test-e2e` (scripts/e2e/run-e2e.sh)", e2eRunnerNetnsEnv)
-		}
-		if !e2eNestedUserNamespace() {
-			e2eSkipUnmet(t, "cannot confirm this process runs in a dedicated network namespace (no user namespace isolation) — run it through `just test-e2e` (scripts/e2e/run-e2e.sh)")
-		}
+	if err := e2eCheckNetnsFD(os.Getenv(e2eRunnerNetnsEnv)); err != nil {
+		t.Fatalf("refusing network operations: %v — run through `just test-e2e`", err)
 	}
 
 	if _, err := exec.LookPath("ip"); err != nil {
@@ -326,13 +352,17 @@ func e2eRequireKernelWireGuard(t *testing.T) *wgctrl.Client {
 	// carrying the probe name (review T1); the message says how to clear
 	// a leftover from an interrupted run instead.
 	const probe = "wge2eprobe"
-	if err := runIP(t, "link", "add", probe, "type", "wireguard"); err != nil {
+	created, err := e2eProbe(func(op string) error {
+		if op == "add" {
+			return runIP(t, "link", "add", probe, "type", "wireguard")
+		}
+		return runIP(t, "link", "del", probe)
+	}, t.Cleanup)
+	if err != nil {
 		_ = c.Close()
-		e2eSkipUnmet(t, "cannot create the probe interface %s in this network namespace (CAP_NET_ADMIN or the WireGuard kernel module unavailable, or the name is already in use — remove a leftover from an interrupted run): %v — run through `just test-e2e`", probe, err)
-	}
-	t.Cleanup(func() { _ = runIP(t, "link", "del", probe) })
-	if err := runIP(t, "link", "del", probe); err != nil {
-		_ = c.Close()
+		if !created {
+			e2eSkipUnmet(t, "cannot create the probe interface %s: %v — run through `just test-e2e`", probe, err)
+		}
 		t.Fatalf("delete the probe interface %s: %v", probe, err)
 	}
 	return c

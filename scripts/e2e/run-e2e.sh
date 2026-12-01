@@ -15,11 +15,8 @@
 #      controlled-snapshot suite so its real result is visible, and
 #      exit 77 — never a fake green.
 #
-# Inside whichever namespace it creates, the script exports
-# E2E_ISOLATED_NETNS=1: the kernel scenario refuses to touch a network
-# namespace whose isolation it cannot confirm, and this marker — set
-# only inside the namespace the runner itself created — is the
-# confirmation it accepts (review T1).
+# After unshare, a helper opens its network namespace and passes the
+# descriptor to the test process, which checks its type and identity.
 #
 # Both the daemon and the race-instrumented e2e test binary are built
 # here, before any isolation: the namespace runs a prebuilt binary and
@@ -72,6 +69,9 @@ fi
 # is the suite's own ceiling: the kernel scenario waits out the
 # 300-second suppression threshold for real.
 suite=("$work/wirelogd-e2e.test" -test.v -test.count=1 -test.timeout=30m)
+# This shell executes only after unshare succeeded. Descriptor 3 remains
+# open across exec; no descriptor needs to cross the sudo boundary.
+namespace_helper=(bash -c 'exec 3</proc/thread-self/ns/net; export E2E_NETNS_FD=3; exec "$@"' bash)
 
 # run_suite runs one suite invocation through tee and returns its exit
 # status, so a failing unshare or a failing suite reaches the
@@ -90,13 +90,13 @@ report_fail() {
 status=0
 if [ "$(id -u)" -eq 0 ]; then
     echo "==> running the e2e suite as root in a fresh network namespace"
-    run_suite unshare --net env E2E_ISOLATED_NETNS=1 "${suite[@]}" || status=$?
+    run_suite unshare --net "${namespace_helper[@]}" "${suite[@]}" || status=$?
 elif unshare --user --map-root-user --net true 2>/dev/null; then
     echo "==> running the e2e suite through an unprivileged user + network namespace"
-    run_suite unshare --user --map-root-user --net env E2E_ISOLATED_NETNS=1 "${suite[@]}" || status=$?
+    run_suite unshare --user --map-root-user --net "${namespace_helper[@]}" "${suite[@]}" || status=$?
 elif sudo -n true 2>/dev/null; then
     echo "==> running the e2e suite through sudo in a fresh network namespace"
-    run_suite sudo env PATH="$PATH" E2E_WIRELOGD_BIN="$E2E_WIRELOGD_BIN" E2E_ISOLATED_NETNS=1 unshare --net "${suite[@]}" || status=$?
+    run_suite sudo -n env PATH="$PATH" E2E_WIRELOGD_BIN="$E2E_WIRELOGD_BIN" unshare --net "${namespace_helper[@]}" "${suite[@]}" || status=$?
 else
     echo "E2E REPORT: UNMET PREREQUISITE — no privilege path to a dedicated network namespace." >&2
     echo "  Tried: root, unshare --user --map-root-user --net, passwordless sudo." >&2

@@ -22,11 +22,15 @@ namespace through the strongest privilege path available:
 | Passwordless sudo | `sudo unshare --net` | CI runners |
 | None of these | — | The script prints `E2E REPORT: UNMET PREREQUISITE`, runs only the controlled-snapshot suite, and exits 77 |
 
-The suite never fakes a green run: the kernel scenario refuses to run
-in the initial (host) namespace — a direct `go test -tags=e2e` run
-reports `UNMET PREREQUISITE` as a skip — and the script also exits 77
-when a privilege path existed but a kernel scenario could not run for
-another reason (for example a kernel without the WireGuard module).
+The suite never fakes a green run. `go test` prints `t.Skipf` messages
+only in verbose mode, so the runner always passes `-v` and captures the
+whole log — without it, a skipped kernel scenario would be invisible
+and the run would look green. The script greps the captured log for
+the `UNMET PREREQUISITE` marker and exits 77 on any hit. That covers
+both the kernel scenario refusing the initial (host) namespace — a
+direct `go test -tags=e2e -v` run reports the marker as a skip — and a
+privilege path that exists but cannot run a kernel scenario for another
+reason (for example a kernel without the WireGuard module).
 GitHub's `E2E` workflow (`workflow_dispatch`, `.github/workflows/e2e.yml`)
 runs the same recipe on a hosted runner, where the sudo path applies.
 

@@ -27,7 +27,7 @@ is not reported, though a clearly future timestamp is reported as an
 anomaly even in that snapshot, and a query failure before it still writes
 the interruption and resumption records. A snapshot carries each peer's
 latest handshake, so several handshakes between two polls coalesce into
-one timestamp, and short reconnections within the threshold are
+one timestamp, and short reconnections within the threshold may be
 suppressed. The kernel does not report who initiated a handshake, and
 disconnects are not reported either.
 .PP
@@ -108,10 +108,10 @@ stuck kernel dump would delay shutdown until it returns.
 .SH ENVIRONMENT
 .PP
 Never set \fBNLDEBUG\fP on a production daemon. A non-empty NLDEBUG enables
-the netlink debugger used for the WireGuard query at level 1, the level
-that logs every netlink message, payload included, to standard error,
-while NLDEBUG=level=0 enables the debugger at level 0 and suppresses the
-message dumps. WireGuard device dumps can carry the interface private key
+the netlink debugger used for the WireGuard query, defaulting to level 1;
+the level can be overridden. Level 1 or higher can write raw netlink
+payloads to standard error, while NLDEBUG=level=0 suppresses the message
+dumps. WireGuard device dumps can carry the interface private key
 and peer preshared keys, so the output is secret-bearing: keep it
 access-restricted, destroy it, and do not forward it to the journal or a
 log shipper. The shipped unit removes NLDEBUG from the service

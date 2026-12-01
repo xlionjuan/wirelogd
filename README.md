@@ -139,7 +139,7 @@ Build the binary first, then run the install recipe as root:
 ```
 $ just build
 $ sudo just install          # default prefix: /usr/local
-$ sudo just install /usr     # the prefix is positional
+$ sudo just install /opt/wl  # the prefix is positional
 ```
 
 The prefix must be a non-empty absolute path built from letters, digits
@@ -157,6 +157,11 @@ the service a private `/tmp` and `/var/tmp` (the host's are invisible
 to it), so while a prefix under those trees is accepted, the service
 cannot execute the binary from there — keep source-install prefixes
 under `/usr`, `/opt` or similar trees.
+
+The supported `/usr` prefix overlaps the Debian package's executable,
+manual page and sample configuration paths. Installing there can overwrite
+package-managed files, and uninstalling with that prefix removes them;
+avoid it when the Debian package is installed.
 
 The recipe installs the built executable, the manual page, the sample
 configuration and the systemd unit, creates the `wirelogd` system
@@ -254,11 +259,12 @@ sudoers rule: the daemon queries the kernel over Netlink as the dedicated
 ambient capabilities.
 
 > **Never set `NLDEBUG` for a production service.** A non-empty `NLDEBUG`
-> turns on raw Netlink debug logging that dumps WireGuard key material to
-> stderr. While the unit's `UnsetEnvironment=NLDEBUG` is in effect, the
-> journal never receives raw Netlink traffic from this service; a process
-> started outside the unit, or a unit copy without that directive, does
-> not get the guarantee.
+> enables the Netlink debugger, defaulting to level 1; the level can be
+> overridden. Level 1 or higher can write raw Netlink payloads containing
+> WireGuard key material to stderr; `NLDEBUG=level=0` suppresses message
+> dumps. The shipped unit removes the variable with
+> `UnsetEnvironment=NLDEBUG`; a process outside that unit or a unit copy
+> without the directive has no such protection.
 
 ## Configuration
 
@@ -318,9 +324,9 @@ both are rejected before the daemon starts monitoring.
 
 ## Security notes
 
-- No private key material appears in any output. The projected snapshot has
-  no fields for interface private keys or peer preshared keys, so no code
-  path can serialize them; peer public keys do appear — they are the
+- Wirelogd's own audit records, general log and projected debug output do
+  not contain interface private keys or peer preshared keys. The projected
+  snapshot has no fields for them; peer public keys do appear — they are the
   records' peer identity — in audit records and the debug dump alike.
   Failed queries are reported with the fixed classification
   `query_failed`, never with error text, which could otherwise quote raw
@@ -331,9 +337,9 @@ both are rejected before the daemon starts monitoring.
 - **Never set `NLDEBUG` on a production daemon.** The WireGuard query goes
   through the `github.com/mdlayher/netlink` package underneath wgctrl-go,
   which reads `NLDEBUG` as debug arguments: a non-empty value enables the
-  netlink debugger at level 1 — the level that logs every Netlink message,
-  payload included, to standard error — while `NLDEBUG=level=0` enables
-  the debugger at level 0 and suppresses the message dumps. WireGuard
+  netlink debugger, defaulting to level 1, and the level can be overridden.
+  Level 1 or higher can write raw Netlink payloads to standard error;
+  `NLDEBUG=level=0` suppresses the message dumps. WireGuard
   device dumps can carry the interface private key and per-peer preshared
   keys, so `NLDEBUG` output is secret-bearing: keep it access-restricted,
   destroy it, and never forward it to the journal or a log shipper. The

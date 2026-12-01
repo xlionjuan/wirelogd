@@ -44,8 +44,8 @@ unknown value.
 
 The two records below were captured from a live run on a setup with two
 kernel WireGuard interfaces; both records are from the wg0 interface, and
-the suppression threshold was lowered to 5 seconds so the kernel's roughly
-two-minute rekey produced a gap event:
+the suppression threshold was lowered to 5 seconds. The observed handshake
+timestamps are about 121 seconds apart, producing a gap event:
 
 ```json
 {"schema_version":1,"event":"peer_handshake_observed","reason":"first_observed_handshake","interface":"wg0","peer_public_key":"NpmkklWMRlPLQr/cMPDHyk0rdZtgJcLe1UYy0Wshyi8=","handshake_at":"2026-12-01T00:39:47.386248462Z","observed_at":"2026-12-01T00:39:47.390013919Z","endpoint_observed":"127.0.0.1:20001","allowed_ips":["10.99.0.2/32"]}
@@ -57,10 +57,9 @@ a handshake the kernel stamped at `00:39:47.386248462`, and the poll that
 reported it sampled its observation clock at `00:39:47.390013919` — about
 four milliseconds later, because the kernel stamps the handshake and the
 daemon samples its observation clock separately. The second record is the
-same peer about 121 seconds later, when the session had been rekeyed — a
-cadence consistent with WireGuard's routine rekeying, whose direction the
-record does not reveal. The gap exceeds the experiment's 5-second
-threshold, so the handshake was recorded again with `reason`
+same peer about 121 seconds later, a cadence consistent with routine
+rekeying but not proof of its cause or direction. The observed gap exceeds
+the experiment's 5-second threshold, so the handshake was recorded again with `reason`
 `after_handshake_gap`.
 
 ### `peer_handshake_anomaly`
@@ -92,7 +91,7 @@ tests' assertion values, not a captured run:
 | `schema_version` | Schema version, currently `1`. |
 | `event` | `observation_interrupted`. |
 | `observed_at` | When the failure was observed. |
-| `error` | The fixed classification `query_failed`, never the error text: a wgctrl error chain can quote a raw control response verbatim, and those are excluded from every output. |
+| `error` | The fixed classification `query_failed`, never the error text: a wgctrl error chain can quote a raw control response verbatim, which Wirelogd excludes from its own audit and general logs. |
 
 ```json
 {"schema_version":1,"event":"observation_interrupted","observed_at":"2025-01-01T00:02:00Z","error":"query_failed"}
@@ -122,25 +121,26 @@ afterwards resumed it at `00:03:00`.
 
 ## Field policy
 
-Records contain only the fields listed above. Private keys, preshared
-keys and raw control responses never appear: the projected snapshot
-has no fields for them, so no code path can serialize them. The debug
-dump of the full peer snapshot is marshaled only when debug logging is
+Records contain only the fields listed above. Wirelogd's own audit,
+general log and projected debug output exclude interface private keys,
+peer preshared keys and raw control responses: the projected snapshot
+has no fields for them. The debug dump of the full peer snapshot is
+marshaled only when debug logging is
 enabled (`-debug`), and it carries only the interface name, public
 key, endpoint, allowed CIDRs and handshake timestamp.
 
 Failed queries get the same exclusion at their boundary: the
 `observation_interrupted` record and the general log's
 `WireGuard query failed` line both carry the fixed classification
-`query_failed`, never the error text — the error text never appears
-in any output. Wirelogd therefore does not record why a query failed;
-diagnose the query with `wg` itself.
+`query_failed`, never the error text — Wirelogd's own logs and audit
+records do not include that error text. Wirelogd therefore does not record
+why a query failed; diagnose the query with `wg` itself.
 
 One environment variable can defeat the exclusion in practice: a
 non-empty `NLDEBUG` enables the netlink debugger underneath the
-WireGuard query at level 1 — the level that logs every netlink message,
-payload included, to standard error — while `NLDEBUG=level=0` enables
-the debugger at level 0 and suppresses the message dumps. WireGuard
+WireGuard query, defaulting to level 1; the level can be overridden.
+Level 1 or higher can write raw netlink payloads to standard error,
+while `NLDEBUG=level=0` suppresses the message dumps. WireGuard
 device dumps can carry the interface private key and peer preshared
 keys. Never set `NLDEBUG` on a production daemon, and treat any output
 produced with it as secret-bearing: restrict access, destroy it, and
@@ -175,7 +175,8 @@ line is dropped. For example:
 The report goes to stderr directly, not through the general log
 destination: every `-log-destination` may be the same broken stdout
 the audit write failed on, so the report cannot depend on the general
-log writer succeeding. Standard error carries diagnostics only.
+log writer succeeding. Wirelogd writes these diagnostics to standard
+error; dependency debug output can also appear there if enabled.
 
 Broken pipes do not kill the daemon: SIGPIPE is ignored, so a write
 to a pipe without a reader returns `EPIPE` to the writer — reported

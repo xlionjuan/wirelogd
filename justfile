@@ -96,9 +96,9 @@ install prefix=prefix:
         echo "error: {{ binary }} not found; run 'just build' first" >&2
         exit 1
     fi
-    install -Dm755 {{ binary }} {{ prefix }}/bin/{{ binary }}
-    install -Dm644 man/wirelogd.1 {{ prefix }}/share/man/man1/wirelogd.1
-    install -Dm644 contrib/config.json {{ prefix }}/share/wirelogd/config.json
+    install -Dm755 {{ binary }} "{{ prefix }}/bin/{{ binary }}"
+    install -Dm644 man/wirelogd.1 "{{ prefix }}/share/man/man1/wirelogd.1"
+    install -Dm644 contrib/config.json "{{ prefix }}/share/wirelogd/config.json"
     # The unit ships with the Debian binary path; render ExecStart for
     # this prefix. /etc/systemd/system is on the unit search path of every
     # systemd, independent of the prefix chosen for the other files.
@@ -111,7 +111,7 @@ install prefix=prefix:
     # upgrades and re-installs preserve local configuration.
     install -d -m 0755 /etc/wirelogd
     if [ ! -e /etc/wirelogd/wirelogd.json ]; then
-        install -m 0644 {{ prefix }}/share/wirelogd/config.json /etc/wirelogd/wirelogd.json
+        install -m 0644 "{{ prefix }}/share/wirelogd/config.json" /etc/wirelogd/wirelogd.json
     fi
     if ! getent passwd wirelogd >/dev/null 2>&1; then
         useradd --system --user-group --home-dir /run/wirelogd \
@@ -149,9 +149,9 @@ uninstall prefix=prefix:
         systemctl daemon-reload
         systemctl reset-failed wirelogd.service >/dev/null 2>&1 || true
     fi
-    rm -f {{ prefix }}/bin/{{ binary }}
-    rm -f {{ prefix }}/share/man/man1/wirelogd.1
-    rm -f {{ prefix }}/share/wirelogd/config.json
-    rmdir --ignore-fail-on-non-empty {{ prefix }}/share/wirelogd \
-        {{ prefix }}/share/man/man1 {{ prefix }}/share/man {{ prefix }}/share \
-        {{ prefix }}/bin {{ prefix }} || true
+    rm -f "{{ prefix }}/bin/{{ binary }}"
+    rm -f "{{ prefix }}/share/man/man1/wirelogd.1"
+    rm -f "{{ prefix }}/share/wirelogd/config.json"
+    rmdir --ignore-fail-on-non-empty "{{ prefix }}/share/wirelogd" \
+        "{{ prefix }}/share/man/man1" "{{ prefix }}/share/man" \
+        "{{ prefix }}/share" "{{ prefix }}/bin" "{{ prefix }}" || true

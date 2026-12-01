@@ -183,8 +183,9 @@ to a pipe without a reader returns `EPIPE` to the writer — reported
 like any write error — instead of terminating the process. A full
 pipe with a live reader behaves differently: the write blocks until
 the consumer drains the pipe, no error is returned and nothing is
-reported, and the daemon then waits on that write. Consumers should
-keep draining stdout.
+reported, and the daemon then waits on that write. Once #24's orderly
+shutdown is integrated, a stop signal also waits for the blocked audit
+write to return. Consumers should keep draining stdout.
 
 ## Destinations and modes
 

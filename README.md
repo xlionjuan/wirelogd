@@ -77,12 +77,13 @@ latest completed handshake time at full precision.
   When the peer reappears, a valid handshake already present in that
   snapshot is reported as a first observation, and later handshakes follow
   the suppression rule again.
-- **Shutdown.** SIGINT and SIGTERM stop scheduling: no further round is
-  started, the query already in flight is waited for — the WireGuard query
-  cannot be cancelled and the loop sets no timeout on it — and that round's
-  records are written before the daemon releases its resources. A
-  genuinely stuck kernel dump would delay shutdown until it returns
-  (#24).
+- **Shutdown (once #24 is integrated).** SIGINT and SIGTERM stop scheduling:
+  no further round is started, the query already in flight is waited for —
+  the WireGuard query cannot be cancelled and the loop sets no timeout on it —
+  and that round's records are written before the daemon releases its
+  resources. A genuinely stuck kernel dump would delay shutdown until it
+  returns. An audit write blocked by a full stdout pipe also delays shutdown
+  until the write returns.
 
 ## Usage
 

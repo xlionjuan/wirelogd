@@ -31,10 +31,9 @@ func auditLines(t *testing.T, buf string) []string {
 	return strings.Split(trimmed, "\n")
 }
 
-// TestMain fails the test run when any test leaves a goroutine behind:
-// the daemon observes stop signals in its own scheduling, so it starts
-// no helper goroutines — every goroutine a test starts to drive the
-// daemon must have exited by the end of the run.
+// TestMain fails the test run when any test leaves a goroutine behind.
+// The startup signal watcher must be joined before polling begins, and every
+// goroutine a test starts to drive the daemon must exit by the end of the run.
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
@@ -313,7 +312,9 @@ func TestRunDaemonStopsOnSignalAndClosesDestination(t *testing.T) {
 
 	exited := make(chan int, 1)
 	go func() {
-		exited <- runDaemon(cfg, signals, query, openLog)
+		exited <- runDaemon(cfg, signals, query, guardLogOpen(signals, openLog, func(int) {
+			t.Error("startup guard exited after the destination was opened")
+		}))
 	}()
 
 	<-queried
@@ -363,11 +364,10 @@ func TestRunDaemonQueuedSignalStopsBeforeFirstPoll(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer slog.SetDefault(prevDefault)
 
-	// One P is the reproduction's shape: with no second processor,
-	// nothing can take the processor away from the single running
-	// goroutine between the log destination opening and the loop's
-	// first scheduling check, so a signal delivered during the open is
-	// guaranteed to be still unobserved there.
+	// One P makes the old scheduling window more likely to reproduce,
+	// but does not prevent preemption. The injected opener itself queues
+	// the signal before the loop starts, so the assertion does not rely
+	// on goroutine scheduling.
 	prevProcs := runtime.GOMAXPROCS(1)
 	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
 
@@ -403,6 +403,48 @@ func TestRunDaemonQueuedSignalStopsBeforeFirstPoll(t *testing.T) {
 				t.Errorf("polls after a queued stop signal = %d, want 0: a delivered signal must stop scheduling before the first query", calls)
 			}
 		})
+	}
+}
+
+func TestGuardLogOpenHandoffPreservesStop(t *testing.T) {
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		for i := 0; i < 1000; i++ {
+			signals := make(chan os.Signal, 1)
+			var exited atomic.Bool
+			open := func(wirelogdConfig) (*slog.Logger, io.Closer, error) {
+				signals <- sig
+				return slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil
+			}
+			guard := guardLogOpen(signals, open, func(int) { exited.Store(true) })
+			_, _, err := guard(defaultConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !exited.Load() {
+				select {
+				case got := <-signals:
+					if got != sig {
+						t.Fatalf("signal = %v, want %v", got, sig)
+					}
+				default:
+					t.Fatal("handoff lost the stop signal")
+				}
+			}
+			// The watcher has joined: a later stop must remain queued for
+			// the normal daemon shutdown and must not call exit.
+			exited.Store(false)
+			select {
+			case <-signals:
+			default:
+			}
+			signals <- sig
+			if exited.Load() {
+				t.Fatal("startup watcher survived the handoff")
+			}
+			if got := <-signals; got != sig {
+				t.Fatalf("post-handoff signal = %v, want %v", got, sig)
+			}
+		}
 	}
 }
 
@@ -786,6 +828,26 @@ func TestPollLoopShutdownWhileWaiting(t *testing.T) {
 	// The completed poll was processed; no second poll was scheduled.
 	if calls != 1 {
 		t.Errorf("polls after the stop signal = %d, want 1", calls)
+	}
+}
+
+func TestWaitForRefreshStopsOnSignal(t *testing.T) {
+	const refresh = 30 * time.Second
+	loop := &pollLoop{refresh: refresh}
+	signals := make(chan os.Signal, 1)
+	stop := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() { done <- loop.waitForRefresh(stop, signals) }()
+	signals <- syscall.SIGTERM
+	select {
+	case stopped := <-done:
+		if !stopped {
+			t.Error("signal did not stop the refresh wait")
+		}
+	case <-time.After(2 * time.Second):
+		close(stop)
+		<-done
+		t.Fatal("signal did not interrupt the refresh wait within 2 seconds")
 	}
 }
 

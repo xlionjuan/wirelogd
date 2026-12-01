@@ -19,6 +19,7 @@ import (
 	"log/syslog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -83,7 +84,8 @@ func main() {
 	// the built-in defaults: defaults, then file, then flags.
 	cfg = applyFlagOverrides(cfg, configFromArgs, isFlagPassed)
 
-	os.Exit(runStartup(cfg, showVersion, os.Stdout, notifyStopSignals(), queryPeerSnapshot, openLogger))
+	signals := notifyStopSignals()
+	os.Exit(runStartup(cfg, showVersion, os.Stdout, signals, queryPeerSnapshot, guardLogOpen(signals, openLogger, os.Exit)))
 }
 
 // defaultConfig returns the built-in configuration every layering step
@@ -237,15 +239,11 @@ func runDaemon(cfg wirelogdConfig, signals <-chan os.Signal, query func() (peerS
 		debugSnapshot: debugSnapshot,
 		refresh:       refresh,
 	}
-	// The loop observes the stop signals directly. notifyStopSignals
-	// captured them before the log destination was opened, so a
-	// signal delivered during the open is already queued on the
-	// channel and stops scheduling before the first query: no
-	// forwarded stop channel stands between the signal and the loop's
-	// scheduling whose timing could let a delivered signal slip past
-	// and start one more poll. Production has no separate stop
-	// channel — only tests drive one — so stop is nil and the signals
-	// are the only way this loop stops.
+	// The loop observes the stop signals directly. The startup guard
+	// has joined before this point, and returns any signal it consumed
+	// after the log destination was handed off to the same channel.
+	// Thus a queued signal stops scheduling before the first query.
+	// Production has no separate stop channel; only tests drive one.
 	loop.run(nil, signals)
 
 	slog.Info("stop wirelogd")
@@ -260,9 +258,53 @@ func runDaemon(cfg wirelogdConfig, signals <-chan os.Signal, query func() (peerS
 }
 
 // logOpener opens the general log destination for the daemon path.
-// main wires openLogger; passing a different opener is the seam that
-// lets a test observe the destination's close.
+// main wraps openLogger with the startup signal guard; passing a different
+// opener also lets tests observe the destination's close.
 type logOpener func(cfg wirelogdConfig) (*slog.Logger, io.Closer, error)
+
+// guardLogOpen permits a stop to terminate the process while the destination
+// is still opening. Open is deliberately unchanged: in particular, FIFO and
+// device opens retain their blocking semantics. Before returning the opened
+// resource to runDaemon, the opener commits the handoff under mu and joins
+// the watcher; after that point only the normal ordered shutdown can run.
+// A signal selected after the handoff is returned to the signal queue before
+// the watcher exits. If another signal already filled the queue, that signal
+// is sufficient to stop scheduling. Before the handoff no daemon records
+// have been written; process exit lets the OS close any acquired descriptors.
+func guardLogOpen(signals chan os.Signal, open logOpener, exit func(int)) logOpener {
+	return func(cfg wirelogdConfig) (*slog.Logger, io.Closer, error) {
+		var mu sync.Mutex
+		handedOff := false
+		finished := make(chan struct{})
+		joined := make(chan struct{})
+		go func() {
+			defer close(joined)
+			select {
+			case sig := <-signals:
+				mu.Lock()
+				if !handedOff {
+					exit(0)
+					mu.Unlock()
+					return
+				}
+				mu.Unlock()
+				select {
+				case signals <- sig:
+				default:
+				}
+			case <-finished:
+			}
+		}()
+
+		logger, closer, err := open(cfg)
+		mu.Lock()
+		handedOff = true
+		mu.Unlock()
+		close(finished)
+		<-joined
+		return logger, closer, err
+	}
+}
 
 // openLogger validates the general log configuration and opens its
 // destination. The log format is validated before anything is opened,

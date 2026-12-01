@@ -35,6 +35,17 @@ Usage of ./build/wirelogd-darwin-arm64:
         wireguard handshake timeout in seconds
 ```
 
+With the packaged unit's sandboxing in mind for `-log-destination`:
+`ProtectSystem=full` makes `/usr` and `/etc` read-only,
+`PrivateTmp=yes` redirects `/tmp` and `/var/tmp` to per-service
+directories, and `ProtectHome=yes` hides `/home`, `/root` and
+`/run/user`. A file log destination must therefore live somewhere the
+service can write and still see — under `/var`, for example, with
+permissions for the `wirelogd` account. The daemon aborts at startup
+when it cannot open its log destination, so the default `stdout` (JSON
+Lines into the journal) is the supported setup for the packaged
+service.
+
 ## Installation
 
 ### Sources
@@ -48,16 +59,20 @@ $ sudo just install /usr     # the prefix is positional
 ```
 
 The prefix must be a non-empty absolute path built from letters, digits
-and the characters `/ . _ + -`; the recipes reject anything else with an
-error before touching the system. The prefix is interpolated into shell
-code, a sed replacement and the unit's `ExecStart` line, so whitespace
+and the characters `/ . _ + -`, and it must not be `/` itself or start
+with `//`; the recipes reject anything else with an error before
+touching the system. The prefix is interpolated into shell code, a sed
+replacement and the unit's `ExecStart` line, so whitespace
 (`wire log`), metacharacters (`a&b`), an empty value or a relative path
 would otherwise corrupt the installation or produce a unit systemd
-rejects. The unit's `ProtectHome=yes` and `PrivateTmp=yes` also hide
-`/home`, `/root` and the host `/tmp` from the service, so while a prefix
-under those trees is accepted, the service cannot execute the binary
-from there — keep source-install prefixes under `/usr`, `/opt` or
-similar trees.
+rejects, and a `/` or `//bin` prefix resolves into the distribution's
+merged `/usr` tree (`//bin` is `/usr/bin`), writing over or deleting
+package-managed files. The unit's `ProtectHome=yes` and
+`PrivateTmp=yes` also hide `/home`, `/root` and `/run/user` and give
+the service a private `/tmp` and `/var/tmp` (the host's are invisible
+to it), so while a prefix under those trees is accepted, the service
+cannot execute the binary from there — keep source-install prefixes
+under `/usr`, `/opt` or similar trees.
 
 The recipe installs the built executable, the manual page, the sample
 configuration and the systemd unit, creates the `wirelogd` system
@@ -74,19 +89,32 @@ systemd runs as PID 1, enables and starts the service:
 
 The unit always goes to `/etc/systemd/system`, which every systemd searches
 independently of the prefix; its `ExecStart` is rendered for the chosen
-prefix, and the other artifacts move with it.
+prefix, and the other artifacts move with it. Note that
+`systemctl enable --now` starts the unit only when it is not already
+active: re-running the recipe or switching prefixes does not restart a
+running service, so the old executable keeps running until you run
+`systemctl restart wirelogd` (the verification doc records the
+`MainPID` procedure that proves the switch).
 
 The live configuration is `/etc/wirelogd/wirelogd.json`. It is created
-from the sample only when absent and never overwritten, so re-installing
-or upgrading preserves local configuration. An installation made with
-the old layout — whose unit read `/etc/wirelogd/config.json` as its live
+only when absent — a dangling symlink in its place counts as present
+and is never replaced — and never overwritten, so re-installing or
+upgrading preserves local configuration. An installation made with the
+old layout — whose unit read `/etc/wirelogd/config.json` as its live
 configuration — is migrated on the next `just install`: that file is
-adopted as the live configuration when no live file exists yet. The
-sample itself is refreshed on re-install, so new defaults stay visible.
+adopted as the live configuration when no live file exists yet,
+keeping its own permissions and ownership (`cp -p`), and the mode of an
+existing `/etc/wirelogd` directory is left untouched. The sample
+itself is refreshed on re-install, so new defaults stay visible.
 
-`just uninstall` stops and disables the service and removes the
-installed files, including the unit file — with or without a running
-systemd manager. Pass the same prefix you installed with
+`just uninstall` removes the installed files, including the unit
+file — with or without a running systemd manager. Stopping and
+disabling the service happens only when systemd runs as PID 1:
+without a manager there is nothing to stop or disable, and a wants
+symlink left by an earlier enable may remain on disk under
+`/etc/systemd/system/multi-user.target.wants/`; it points at the
+removed unit, so it changes nothing, but delete it manually to leave
+no trace. Pass the same prefix you installed with
 (`just uninstall /opt/wl`). It preserves the service account and the
 live configuration.
 
@@ -100,23 +128,41 @@ to `/lib/systemd/system/wirelogd.service`, the manual page to
 or group of the same name instead of failing, and bootstraps
 `/etc/wirelogd/wirelogd.json` from the sample on first install.
 
-On first install the unit is enabled through `deb-systemd-helper`, which
-applies the preset policy, records its state and runs even without a
-systemd manager; it is started through `deb-systemd-invoke`, which the
-`policy-rc.d` policy can veto and which only acts when systemd runs as
-PID 1 (inside stock Debian containers that policy denies the start by
-design).
+On first install the unit is enabled through `deb-systemd-helper`: it
+applies the preset policy when a `systemctl` is available (without one
+it enables unconditionally), records its state and runs even without a
+systemd manager. The service is started through `deb-systemd-invoke`,
+which the `policy-rc.d` policy can veto and which only acts when
+systemd runs as PID 1 (inside stock Debian containers that policy
+denies the start by design).
 
 Upgrades from the old layout — whose live configuration lived in
-`/etc/wirelogd/config.json` as a regular package file — migrate that file
-to `/etc/wirelogd/wirelogd.json` in the preinst, before dpkg unpacks and
-removes the old path, so local settings survive the upgrade. The packaged
-sample under `/usr/share` refreshes on every upgrade; the live
-configuration is never touched again. An upgrade reproduces the enable
-state snapshotted before the unpack — the preset policy never re-enables
-a unit the administrator disabled — and restarts the service only while
-it is running: a stopped service stays stopped, and a disabled but
-running service restarts like any other running service.
+`/etc/wirelogd/config.json` as a regular package file — migrate that
+file to `/etc/wirelogd/wirelogd.json`: the preinst stages a copy under
+`/var/lib/wirelogd` while the old file still exists (the unpack of the
+new version deletes the old path, with no new package file written in
+its place), and the postinst lands the staged copy only when no live
+configuration exists, keeping the file's own permissions and
+ownership. If the unpack fails, the postrm `abort-upgrade` discards
+the stage and a retry re-captures the old file as it is then, so a
+half-finished upgrade never shadows edits the administrator made in
+the meantime; an administrator-provided live file always wins. The
+packaged sample under `/usr/share` refreshes on every upgrade; the
+live configuration is never touched again.
+
+An upgrade never re-applies the preset policy: the enable state the
+administrator left on disk — the unit's wants symlink — is kept exactly
+as-is and only registered with `deb-systemd-helper update-state`, so
+later helper invocations honour the disk state instead of the preset
+(disabling between the unpack and the configure sticks, and so does
+enabling). The service restart goes through `deb-systemd-invoke
+try-restart`, which only acts when systemd runs as PID 1, can be
+vetoed by `policy-rc.d`, and only restarts a service that is running:
+a stopped service stays stopped, and a disabled but running service
+restarts like any other running service. The maintainer scripts
+tolerate failures of the reload, state-registration and restart steps
+(`|| true`) so a failed helper never fails the configure — confirm the
+running state through the journal after upgrading.
 
 Neither installation path requires `/etc/wireguard`, `setfacl` or a
 sudoers rule: the daemon queries the kernel over Netlink as the dedicated
@@ -125,9 +171,10 @@ ambient capabilities.
 
 > **Never set `NLDEBUG` for a production service.** A non-empty `NLDEBUG`
 > turns on raw Netlink debug logging that dumps WireGuard key material to
-> stderr. The unit keeps `NLDEBUG` out of the service environment
-> (`UnsetEnvironment=NLDEBUG`), so the journal never receives raw Netlink
-> traffic.
+> stderr. While the unit's `UnsetEnvironment=NLDEBUG` is in effect, the
+> journal never receives raw Netlink traffic from this service; a process
+> started outside the unit, or a unit copy without that directive, does
+> not get the guarantee.
 
 ## Configuration
 

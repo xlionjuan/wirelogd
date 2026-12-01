@@ -6,34 +6,32 @@ set -e
 
 case "$1" in
 upgrade)
-    # Legacy configuration migration. Old packages ship the sample as
-    # /etc/wirelogd/config.json and the old unit reads that file as
-    # its live configuration. It is a regular package file (not a
-    # conffile), so unpacking this version would overwrite it, and
-    # dpkg then removes the path entirely because the new package no
-    # longer lists it. Copy it to the live path while the
-    # administrator's settings are still on disk. An existing live
-    # configuration always wins: this is an upgrade, not a restore.
-    if [ -f /etc/wirelogd/config.json ] \
-        && [ ! -e /etc/wirelogd/wirelogd.json ]; then
-        install -m 0644 /etc/wirelogd/config.json \
-            /etc/wirelogd/wirelogd.json
+    # Legacy configuration migration. The old package ships its live
+    # configuration as /etc/wirelogd/config.json, a regular package
+    # file (not a conffile). The new package no longer lists that
+    # path -- the sample moved to /usr/share/wirelogd/config.json --
+    # so unpacking this version deletes the old file outright, with
+    # no new package file written in its place. Capture it here,
+    # while it still exists and the old version still reads it.
+    #
+    # The copy is staged under /var/lib/wirelogd rather than written
+    # straight to the live path: if the unpack fails, dpkg leaves the
+    # old version installed and a retry re-runs this script, and a
+    # copy already landed at /etc/wirelogd/wirelogd.json would survive
+    # as a stale snapshot, shadowing edits the administrator made to
+    # the still-running old configuration in between. Staging keeps
+    # the migration retryable: every attempt re-captures the old file
+    # as it is then, the postinst lands the staged copy only when no
+    # live configuration exists, and the postrm abort-upgrade
+    # discards a stage that will never be landed.
+    #
+    # cp -p keeps the file's own mode and ownership: the migration
+    # must not relax (or tighten) the administrator's permissions.
+    if [ -f /etc/wirelogd/config.json ]; then
+        [ -d /var/lib/wirelogd ] \
+            || install -d -m 0755 /var/lib/wirelogd
+        cp -p /etc/wirelogd/config.json \
+            /var/lib/wirelogd/pending-config.json
     fi
-
-    # Enable-state snapshot. The old package enables the unit through
-    # systemctl directly, so deb-systemd-helper has never recorded a
-    # state for it. Running the helper's enable on first contact would
-    # instead apply the preset policy, which could re-enable a unit the
-    # administrator deliberately disabled. Record the actual state for
-    # the postinst to reproduce; the unit's only [Install] target is
-    # multi-user.target, so the wants symlink is the enable state,
-    # whether or not a manager is running.
-    if [ -e /etc/systemd/system/multi-user.target.wants/wirelogd.service ]; then
-        was=enabled
-    else
-        was=disabled
-    fi
-    install -d -m 0755 /var/lib/wirelogd
-    printf '%s\n' "$was" > /var/lib/wirelogd/was-enabled
     ;;
 esac

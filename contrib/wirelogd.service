@@ -35,8 +35,9 @@ UnsetEnvironment=NLDEBUG
 # Netlink socket, and writes JSON Lines to stdout. The directives below
 # narrow this unit's execution environment rather than deny everything:
 # they make /usr, /boot and /etc read-only, hide /home, /root and
-# /run/user, give the service a private /tmp, block new privileges and
-# namespaces and access to kernel tunables, modules and logs, and allow
+# /run/user, give the service a private /tmp and /var/tmp, block new
+# privileges and namespaces and access to kernel tunables, modules
+# and logs, and allow
 # only the AF_NETLINK and AF_UNIX socket families. The Netlink channel
 # itself and CAP_NET_ADMIN stay available, so this sandbox constrains
 # where the daemon can write and which sockets it can open, not which

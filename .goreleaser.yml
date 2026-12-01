@@ -32,3 +32,4 @@ nfpms:
     scripts:
       preinstall: "contrib/preinstall-deb.sh"
       postinstall: "contrib/postinstall-deb.sh"
+      postremove: "contrib/postremove-deb.sh"

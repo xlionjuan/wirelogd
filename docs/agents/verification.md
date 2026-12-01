@@ -48,17 +48,39 @@ with root, they are not part of `just verify`, and CI does not run them.
 Verify installation-layer changes (the contrib scripts, the systemd unit,
 the recipes themselves) on the narrowest surface that changed:
 
-- `shellcheck contrib/postinstall-deb.sh` and
-  `shellcheck contrib/preinstall-deb.sh`, plus a POSIX shell syntax
-  check (`dash -n`) over the preinst, the postinst and the
-  `install`/`uninstall` shebang scripts (render the recipes with
-  `just --dry-run install /usr` and pipe them through `dash -n`).
+- `shellcheck` over every maintainer script
+  (`contrib/preinstall-deb.sh`, `contrib/postinstall-deb.sh`,
+  `contrib/postremove-deb.sh`), plus a POSIX shell syntax check
+  (`dash -n`) over those scripts and the `install`/`uninstall` shebang
+  recipes. just renders `--dry-run` output on **stderr**, not stdout —
+  piping stdout to `dash -n` validates an empty string and proves
+  nothing — so capture the rendering explicitly, confirm it succeeded
+  and is non-empty, then syntax-check what was actually rendered, for
+  both recipes:
+
+  ```sh
+  for spec in "install /usr" "uninstall /usr"; do
+      script=$(just --dry-run $spec 2>&1 >/dev/null) || exit 1
+      [ -n "$script" ] || { echo "empty rendering for '$spec'" >&2; exit 1; }
+      printf '%s\n' "$script" | dash -n || exit 1
+  done
+  ```
 - Reject the pathological prefixes: `just install 'wire log'`,
-  `just install 'a&b'`, `just install ''` and `just install opt/wl`
-  must all exit 1 with the validation error and must not touch the
-  system; a valid prefix (`/usr`, `/opt/wl`) must still install.
-- `systemd-analyze verify` on the unit as installed (after
-  `just install`, or inside the package test container).
+  `just install 'a&b'`, `just install ''`, `just install opt/wl`,
+  `just install /` and `just install //bin` must all exit 1 with the
+  validation error and must not touch the system (check the `/` and
+  `//bin` rejections as root in the container — outside it a broken
+  guard would only be masked by the first permission error); a valid
+  prefix (`/usr`, `/opt/wl`) must still install.
+- `systemd-analyze verify --man=no` on the unit as installed (after
+  `just install`, or inside the package test container). Without
+  `--man=no` the check also resolves the unit's
+  `Documentation=man:wirelogd(1)` reference and fails in minimal
+  containers that lack `man-db` (`Command 'man wirelogd(1)' failed
+  with code 1`); that lookup failure is environmental, not a unit
+  defect — check the man artifact separately (the package installs it
+  at `/usr/share/man/man1/wirelogd.1`, the recipe at
+  `$prefix/share/man/man1/wirelogd.1`).
 - Exercise the Debian package in a disposable container with the layout
   `.goreleaser.yml` produces (executable in `/usr/bin`, unit in
   `/lib/systemd/system`, sample in `/usr/share/wirelogd/config.json`,
@@ -69,14 +91,39 @@ the recipes themselves) on the narrowest surface that changed:
   refreshes.
 - Exercise the upgrade from the old layout: install a package that
   still ships `/etc/wirelogd/config.json` as a regular file with the
-  old unit reading it, edit that file (for example `timeout: 999`),
-  then upgrade to the redesigned package and confirm the edit survives
+  old unit reading it, edit that file (for example `timeout: 999`), then
+  upgrade to the redesigned package and confirm the edit survives
   in `/etc/wirelogd/wirelogd.json` while dpkg removes the old
   `/etc/wirelogd/config.json` path — the migration runs in the preinst,
   so its timing relative to the unpack is what the test proves.
+- Break the first unpack attempt on purpose (a helper package that
+  owns `/usr/share/wirelogd/config.json` makes dpkg refuse the
+  overwrite) and confirm the failed attempt leaves **no live
+  configuration** under `/etc/wirelogd` — only the staged copy under
+  `/var/lib/wirelogd`, discarded by the postrm `abort-upgrade` — while
+  the old version stays installed and its configuration untouched.
+  Edit the old configuration between the attempts, then confirm the
+  completed upgrade lands the newer edit, not the first attempt's
+  stale copy.
+- During the old-layout migration, tighten the legacy file (mode
+  `0640`) and its directory (`0750`) and confirm the landed
+  `/etc/wirelogd/wirelogd.json` keeps the file's mode and ownership
+  and the directory keeps its mode — the migration must preserve the
+  administrator's permissions, not relax them.
 - Confirm the enable state across that old-layout upgrade: disable the
   unit before the upgrade and confirm it is still disabled afterwards
   (the preset policy must not flip it); repeat with the unit enabled.
+  Also split the upgrade — `dpkg --unpack`, then disable the unit the
+  way an offline `systemctl disable` does (remove the wants symlink),
+  then `dpkg --configure` — and confirm the configure keeps it
+  disabled and only registers the state
+  (`deb-systemd-helper was-enabled wirelogd.service` exits non-zero,
+  no wants symlink appears, and a later `deb-systemd-helper enable`
+  does not re-create it).
+- Purge an unpacked-but-unconfigured package (`dpkg --unpack` then
+  `dpkg --purge`) and confirm nothing is left under
+  `/var/lib/wirelogd`; the live configuration under `/etc/wirelogd`
+  survives the purge by design.
 - Confirm the account conflict cases: a pre-existing `wirelogd` group
   without the account, and a pre-existing `wirelogd` account without
   the group, must both install cleanly and leave a service that can

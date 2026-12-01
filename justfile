@@ -91,7 +91,9 @@ install prefix=prefix:
     # assignment inert for the shell; the whitelist then rejects
     # anything another layer could reinterpret ('wire log' would split
     # ExecStart, 'a&b' would repeat the sed match, '' would aim rm at
-    # /bin, 'opt/wl' is not a path systemd accepts).
+    # /bin, 'opt/wl' is not a path systemd accepts), and the root
+    # boundary below rejects / and //-leading prefixes, which resolve
+    # into the distribution's merged /usr tree (//bin is /usr/bin).
     prefix={{ quote(prefix) }}
     case "$prefix" in
         *=*)
@@ -114,6 +116,14 @@ install prefix=prefix:
             exit 1
             ;;
     esac
+    case "$prefix" in
+        /|//*)
+            echo "error: invalid prefix '$prefix': refusing / and" \
+                "//-leading prefixes, which resolve into the" \
+                "distribution's merged /usr tree (//bin is /usr/bin)" >&2
+            exit 1
+            ;;
+    esac
     if [ ! -x {{ binary }} ]; then
         echo "error: {{ binary }} not found; run 'just build' first" >&2
         exit 1
@@ -132,11 +142,16 @@ install prefix=prefix:
     # The live configuration is created only when absent: upgrades and
     # re-installs preserve it, and a legacy /etc/wirelogd/config.json
     # (the old installation's live configuration) is adopted before the
-    # packaged sample, mirroring the Debian preinst migration.
-    install -d -m 0755 /etc/wirelogd
-    if [ ! -e /etc/wirelogd/wirelogd.json ]; then
+    # packaged sample, mirroring the Debian preinst migration. A
+    # dangling symlink in its place counts as present and is never
+    # replaced, and the migration keeps the old file's own mode and
+    # ownership (cp -p) instead of relaxing it, just as it leaves the
+    # mode of an existing /etc/wirelogd directory untouched.
+    [ -d /etc/wirelogd ] || install -d -m 0755 /etc/wirelogd
+    if [ ! -e /etc/wirelogd/wirelogd.json ] \
+        && [ ! -L /etc/wirelogd/wirelogd.json ]; then
         if [ -f /etc/wirelogd/config.json ]; then
-            install -m 0644 /etc/wirelogd/config.json \
+            cp -p /etc/wirelogd/config.json \
                 /etc/wirelogd/wirelogd.json
         else
             install -m 0644 "$prefix/share/wirelogd/config.json" \
@@ -191,6 +206,14 @@ uninstall prefix=prefix:
         /*) ;;
         *)
             echo "error: invalid prefix '$prefix': it must start with /" >&2
+            exit 1
+            ;;
+    esac
+    case "$prefix" in
+        /|//*)
+            echo "error: invalid prefix '$prefix': refusing / and" \
+                "//-leading prefixes, which resolve into the" \
+                "distribution's merged /usr tree (//bin is /usr/bin)" >&2
             exit 1
             ;;
     esac

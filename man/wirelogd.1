@@ -1,9 +1,9 @@
 .nh
-.TH "WIRELOGD" "1" "Apr 2023" "" ""
+.TH "WIRELOGD" "1" "Dec 2026" "" ""
 
 .SH NAME
 .PP
-wirelogd - Wirelogd is a logging daemon for WireGuard.
+wirelogd - WireGuard peer handshake audit daemon
 
 
 .SH SYNOPSIS
@@ -13,7 +13,26 @@ wirelogd - Wirelogd is a logging daemon for WireGuard.
 
 .SH DESCRIPTION
 .PP
-Wirelogd is a logging daemon for WireGuard.
+Wirelogd is a logging daemon for WireGuard. WireGuard does not log the state
+of its peers and, being UDP based, has no concept of connection state, so
+Wirelogd audits peer activity through the latest completed handshake: the
+kernel records a handshake time only once a handshake completes, and RX/TX
+traffic counters do not participate in any decision.
+.PP
+Only the first observation of a valid handshake and a handshake that follows
+a gap longer than the suppression threshold (default 300 seconds) are
+reported. The first snapshot after startup establishes the baselines and
+emits nothing. A snapshot carries each peer's latest handshake, so several
+handshakes between two polls coalesce into one timestamp, and short
+reconnections within the threshold are suppressed. The kernel does not report
+who initiated a handshake, and disconnects are not reported either.
+.PP
+Audit records are written to the daemon's standard output as JSON Lines,
+one JSON object per line, whatever the configured log destination and
+format; the general log follows \fB-log-destination\fP and
+\fB-log-format\fP. See docs/audit-events.md in the wirelogd source for the
+record schema, worked examples and the migration guide from the old JSON
+format.
 
 
 .SH OPTIONS
@@ -23,7 +42,7 @@ Wirelogd is a logging daemon for WireGuard.
 
 .PP
 \fB-debug\fP[=false]
-	enable debug logging
+	enable debug logging; dumps the projected snapshot to the general log (interface name, public key, endpoint, allowed CIDRs and handshake time, never key material)
 
 .PP
 \fB-log-destination\fP=""
@@ -34,13 +53,63 @@ Wirelogd is a logging daemon for WireGuard.
 	logging format, could be "json" or "text" (default "json")
 
 .PP
-\fB-help\fP[=false]
-	help for wirelogd
-
-.PP
 \fB-refresh\fP=0
-	refresh interval in seconds
+	refresh interval in seconds (default 5)
 
 .PP
 \fB-timeout\fP=0
-	wireguard handshake timeout in seconds
+	handshake suppression threshold in seconds (default 300)
+
+.PP
+\fB-version\fP[=false]
+	show version and exit
+
+.PP
+\fB-help\fP[=false]
+	help for wirelogd
+
+.SH CONFIGURATION
+.PP
+A JSON configuration file can be passed with \fB-config\fP. Keys absent from
+the file keep their built-in defaults: debug (false), log_destination
+("stdout"), log_format ("json"), refresh (5) and timeout (300).
+Hard-coded defaults are overridden by the configuration file, and
+explicitly passed flags override the file. A configuration file that
+cannot be read or parsed is a startup error, and an invalid or overflowing
+duration produces a startup error before monitoring starts.
+
+.SH FILES
+.PP
+/etc/wirelogd/config.json
+default configuration file used by the shipped systemd unit; the sample
+is contrib/config.json in the wirelogd source
+
+.SH SIGNALS
+.PP
+SIGINT and SIGTERM stop scheduling and let the daemon shut down, releasing
+its resources.
+
+.SH ENVIRONMENT
+.PP
+Never set \fBNLDEBUG\fP on a production daemon. A non-empty NLDEBUG makes
+the netlink layer used for the WireGuard query log every netlink message,
+payload included, to standard error, and WireGuard device dumps can carry
+the interface private key and peer preshared keys, so the output is
+secret-bearing: keep it access-restricted, destroy it, and do not forward
+it to the journal or a log shipper.
+
+.SH SYSTEMD
+.PP
+The shipped unit runs the daemon as a dedicated wirelogd account granted
+CAP_NET_ADMIN, the Linux kernel query permission, and starts it with
+/etc/wirelogd/config.json. The daemon's stdout JSON Lines arrive in the
+journal; journalctl -u wirelogd.service -o cat -f streams each record as
+one line. Retention, rotation, indexing, forwarding and access control
+belong to the deployment environment.
+
+.SH SEE ALSO
+.PP
+\fBwg\fP(8), \fBjournalctl\fP(1), \fBsystemd\fP(1)
+.PP
+docs/audit-events.md in the wirelogd source: the audit record schema,
+worked examples and the log migration guide.

@@ -11,12 +11,17 @@ ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/wirelogd.json
 Restart=on-failure
 
 # WireGuard device queries require CAP_NET_ADMIN in the user namespace that
-# owns the network namespace (GENL_UNS_ADMIN_PERM on WG_CMD_GET_DEVICE in
-# drivers/net/wireguard/netlink.c). Ambient capabilities grant exactly that
-# capability to the dedicated account, so the daemon needs neither root, nor
-# a sudoers rule, nor read access to the WireGuard key configuration under
-# /etc/wireguard. The bounding set keeps CAP_NET_ADMIN the only capability
-# the process can ever hold.
+# owns the network namespace (GENL_UNS_ADMIN_PERM on WG_CMD_GET_DEVICE).
+# The requirement is stable across kernel versions but its source location
+# is not: kernels 5.6 through the 6.x series, including the ones shipped
+# by Debian 12 and 13, carry the flag in the hand-written
+# drivers/net/wireguard/netlink.c, while newer mainline kernels derive the
+# op table from generated code (drivers/net/wireguard/generated/netlink.c,
+# built from Documentation/netlink/specs/wireguard.yaml). Ambient
+# capabilities grant exactly that capability to the dedicated account, so
+# the daemon needs neither root, nor a sudoers rule, nor read access to the
+# WireGuard key configuration under /etc/wireguard. The bounding set keeps
+# CAP_NET_ADMIN the only capability the process can ever hold.
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
 

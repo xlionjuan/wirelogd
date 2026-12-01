@@ -21,11 +21,15 @@ traffic counters do not participate in any decision.
 .PP
 Only the first observation of a valid handshake and a handshake that follows
 a gap longer than the suppression threshold (default 300 seconds) are
-reported. The first snapshot after startup establishes the baselines and
-emits nothing. A snapshot carries each peer's latest handshake, so several
-handshakes between two polls coalesce into one timestamp, and short
-reconnections within the threshold are suppressed. The kernel does not report
-who initiated a handshake, and disconnects are not reported either.
+reported. The first successful snapshot after startup establishes the
+baselines and emits no handshake events: a handshake already visible there
+is not reported, though a clearly future timestamp is reported as an
+anomaly even in that snapshot, and a query failure before it still writes
+the interruption and resumption records. A snapshot carries each peer's
+latest handshake, so several handshakes between two polls coalesce into
+one timestamp, and short reconnections within the threshold are
+suppressed. The kernel does not report who initiated a handshake, and
+disconnects are not reported either.
 .PP
 Audit records are written to the daemon's standard output as JSON Lines,
 one JSON object per line, whatever the configured log destination and
@@ -38,31 +42,31 @@ format.
 .SH OPTIONS
 .PP
 \fB-config\fP=""
-	path to JSON configuration file
+  path to JSON configuration file
 
 .PP
 \fB-debug\fP[=false]
-	enable debug logging; dumps the projected snapshot to the general log (interface name, public key, endpoint, allowed CIDRs and handshake time, never key material)
+  enable debug logging; dumps the projected snapshot to the general log (interface name, peer public key, endpoint, allowed CIDRs and handshake time; interface private keys and peer preshared keys are never read into the snapshot)
 
 .PP
-\fB-log-destination\fP=""
-	logging destination, could be "stdout", "syslog" or a file path (default "stdout")
+\fB-log-destination\fP=DEST
+  logging destination, could be "stdout", "syslog" or a file path (default "stdout")
 
 .PP
-\fB-log-format\fP=""
-	logging format, could be "json" or "text" (default "json")
+\fB-log-format\fP=FORMAT
+  logging format, could be "json" or "text" (default "json")
 
 .PP
-\fB-refresh\fP=0
-	refresh interval in seconds (default 5)
+\fB-refresh\fP=SECONDS
+  refresh interval in seconds (default 5)
 
 .PP
-\fB-timeout\fP=0
-	handshake suppression threshold in seconds (default 300)
+\fB-timeout\fP=SECONDS
+  handshake suppression threshold in seconds (default 300)
 
 .PP
 \fB-version\fP[=false]
-	show version and exit
+  show version and exit
 
 .SH CONFIGURATION
 .PP
@@ -71,44 +75,62 @@ the file keep their built-in defaults: debug (false), log_destination
 ("stdout"), log_format ("json"), refresh (5) and timeout (300).
 Hard-coded defaults are overridden by the configuration file, and
 explicitly passed flags override the file. A configuration file that
-cannot be read or parsed is a startup error, and an invalid or overflowing
-duration produces a startup error before monitoring starts.
+cannot be read or parsed is a startup error, and an invalid or
+overflowing duration produces a startup error before monitoring starts:
+the refresh interval must be at least 1 second, and neither the
+interval nor the suppression threshold may overflow the conversion to
+nanoseconds.
 
 .SH FILES
 .PP
 /etc/wirelogd/wirelogd.json
-live configuration file read by the shipped systemd unit; created from
-the sample on first install and never overwritten, so upgrades preserve
-it
+live configuration file read by the shipped systemd unit. Created only
+when absent and never overwritten, so re-installing or upgrading
+preserves it; an installation from the old layout, whose live
+configuration was /etc/wirelogd/config.json, has that file adopted in
+place on upgrade, keeping its own permissions and ownership
 
 .PP
-/etc/wirelogd/config.json
-the sample configuration the Debian package ships, from
-contrib/config.json in the wirelogd source; dpkg refreshes it on
-upgrades, and it bootstraps the live configuration on first install
+/usr/share/wirelogd/config.json
+sample configuration the Debian package ships, from contrib/config.json
+in the wirelogd source; dpkg refreshes it on upgrades, and it bootstraps
+the live configuration on first install when no live file exists
 
 .SH SIGNALS
 .PP
 SIGINT and SIGTERM stop scheduling and let the daemon shut down, releasing
-its resources.
+its resources. A stop signal stops the next round from being scheduled;
+the query already in flight is waited for (the WireGuard query cannot be
+cancelled and the polling loop sets no timeout on it), and that round's
+records are written before the log destination is closed. A genuinely
+stuck kernel dump would delay shutdown until it returns.
 
 .SH ENVIRONMENT
 .PP
-Never set \fBNLDEBUG\fP on a production daemon. A non-empty NLDEBUG makes
-the netlink layer used for the WireGuard query log every netlink message,
-payload included, to standard error, and WireGuard device dumps can carry
-the interface private key and peer preshared keys, so the output is
-secret-bearing: keep it access-restricted, destroy it, and do not forward
-it to the journal or a log shipper.
+Never set \fBNLDEBUG\fP on a production daemon. A non-empty NLDEBUG enables
+the netlink debugger used for the WireGuard query at level 1, the level
+that logs every netlink message, payload included, to standard error,
+while NLDEBUG=level=0 enables the debugger at level 0 and suppresses the
+message dumps. WireGuard device dumps can carry the interface private key
+and peer preshared keys, so the output is secret-bearing: keep it
+access-restricted, destroy it, and do not forward it to the journal or a
+log shipper. The shipped unit removes NLDEBUG from the service
+environment with UnsetEnvironment=NLDEBUG; a process started outside
+that unit gets no such guarantee.
 
 .SH SYSTEMD
 .PP
 The shipped unit runs the daemon as a dedicated wirelogd account granted
-CAP_NET_ADMIN, the Linux kernel query permission, and starts it with
-/etc/wirelogd/wirelogd.json. The daemon's stdout JSON Lines arrive in the
-journal; journalctl -u wirelogd.service -f -o cat streams each record as
-one line. Retention, rotation, indexing, forwarding and access control
-belong to the deployment environment.
+CAP_NET_ADMIN, the Linux kernel query permission, with
+ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/wirelogd.json (a source
+install renders the chosen prefix into ExecStart), and it removes NLDEBUG
+from the service environment with UnsetEnvironment=NLDEBUG. The daemon's
+stdout JSON Lines arrive in the journal; journalctl -u wirelogd.service
+-f -o cat streams each record as one line, and -o cat can surface the
+unit's other messages too, so an audit consumer should skip lines it
+cannot parse and select records by their event and schema_version keys.
+Retention, rotation, indexing, forwarding and access control belong to
+the deployment environment.
 
 .SH SEE ALSO
 .PP

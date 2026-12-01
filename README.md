@@ -4,20 +4,25 @@ Wirelogd is a logging daemon for WireGuard. Since WireGuard itself does not log
 the state of its peers (and since it is UDP based so there is no concept of
 "connection state"), Wirelogd relies on the latest completed handshake to
 audit peer activity. The kernel records a handshake time only once a
-handshake completes, so every written record is evidence that the peer's
-session was re-established at that moment, and RX/TX traffic counters do not
-participate in any decision. While there is traffic the handshake should be
-renewed every 2 minutes, so routine rekeys are suppressed: only the first
-observation of a valid handshake and a handshake that follows a gap longer
-than the configured suppression threshold (default 300 seconds) are reported
-as audit events.
+handshake completes, and RX/TX traffic counters do not participate in any
+decision, so every `peer_handshake_observed` record is evidence that the
+peer completed a handshake at that moment — the first observed handshake
+may be the session's initial establishment rather than a re-establishment,
+and the other record kinds (timestamp anomalies, observation interruption
+and resumption) are diagnostics, not handshake evidence. While there is
+traffic the handshake should be renewed every 2 minutes, so routine rekeys
+are suppressed: only the first observation of a valid handshake and a
+handshake that follows a gap longer than the configured suppression
+threshold (default 300 seconds) are reported as audit events.
 The first snapshot after startup only establishes the baselines, so a handshake
 already present then is not reported as a first observation.
 
 Audit records are written to the daemon's standard output as JSON Lines, one
 JSON object per line. `docs/audit-events.md` documents the full record
 schema, worked examples taken from real output, and the migration guide
-from the old JSON format. Raw daemon output looks like this:
+from the old JSON format. The record below shows the full shape; its
+values are the unit tests' assertion values (`events_test.go`), chosen to
+exercise every field rather than captured from a live run:
 
 ```
 {"schema_version":1,"event":"peer_handshake_observed","reason":"first_observed_handshake","interface":"wg0","peer_public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","handshake_at":"2025-01-01T00:01:30.123456789Z","observed_at":"2025-01-01T00:01:35.987654321Z","endpoint_observed":"[2001:db8::1]:51820","allowed_ips":["192.0.2.0/24","2001:db8:10::/64"],"after_observation_gap":true}
@@ -25,20 +30,31 @@ from the old JSON format. Raw daemon output looks like this:
 
 ## Audit model
 
-Wirelogd polls the kernel every `-refresh` seconds (default 5) and reads one
-snapshot of every Linux kernel WireGuard interface in the daemon's network
-namespace. Each peer appears with its latest completed handshake time at
-full precision.
+Wirelogd polls the kernel on a `-refresh`-second cadence (default 5): one
+query-and-process round runs at a time, and every round, successful or
+failed, is followed by one full wait of the refresh interval before the next
+(#24). Each round reads one snapshot of every Linux kernel WireGuard
+interface in the daemon's network namespace, and each peer appears with its
+latest completed handshake time at full precision.
 
 - **Startup baseline.** The first successful snapshot establishes the
-  baselines and emits nothing, including when it is empty. A handshake
-  already visible in that snapshot is not reported.
-- **Suppression.** Every observed handshake advances the peer's baseline,
-  but a record is written only when the gap since the peer's previously
-  observed handshake is strictly greater than the suppression threshold
-  (`-timeout`, default 300 seconds). A gap of at most the threshold — equal
-  included — is suppressed without a record, so short reconnections within
-  the threshold never appear.
+  baselines and emits no handshake events, including when it is empty; a
+  handshake already visible in that snapshot is not reported. Diagnostics
+  can still appear around it: a query failure before the first success
+  writes `observation_interrupted` and the resuming snapshot writes
+  `observation_resumed`, and a clearly future timestamp is reported as a
+  `future_timestamp` anomaly even in the baseline snapshot. A restart
+  rebuilds the baselines from its own first successful snapshot, so
+  handshakes completed while the daemon was down leave no record.
+- **Suppression.** Every observed handshake advances the peer's baseline.
+  For a peer whose baseline is already a valid handshake, a record is
+  written only when the gap since the peer's previously observed handshake
+  is strictly greater than the suppression threshold (`-timeout`, default
+  300 seconds); a gap of at most the threshold — equal included — is
+  suppressed without a record, so short reconnections within the threshold
+  may be suppressed rather than reported. A peer whose baseline is still
+  empty takes its first valid handshake as a first observation instead of
+  the gap rule.
 - **Coalescing.** A snapshot carries each peer's *latest* handshake, so
   several handshakes that happen between two polls coalesce into one
   timestamp; the intermediate ones leave no separate record.
@@ -56,14 +72,36 @@ full precision.
 - **Observation-time fields.** `endpoint_observed` and `allowed_ips` are the
   values the snapshot reported at observation time, not values from the
   moment of the handshake.
-- **Disappearing peers.** A peer absent from three consecutive snapshots
-  loses its state; when it reappears, its next handshake counts as a first
-  observation again.
+- **Disappearing peers.** A peer absent from three consecutive successful
+  snapshots loses its state — failed queries do not count as absences.
+  When the peer reappears, a valid handshake already present in that
+  snapshot is reported as a first observation, and later handshakes follow
+  the suppression rule again.
+- **Shutdown.** SIGINT and SIGTERM stop scheduling: no further round is
+  started, the query already in flight is waited for — the WireGuard query
+  cannot be cancelled and the loop sets no timeout on it — and that round's
+  records are written before the daemon releases its resources. A
+  genuinely stuck kernel dump would delay shutdown until it returns
+  (#24).
 
 ## Usage
 
+`-version` prints the version embedded at build time; `just build` stamps it
+from `git describe --always --dirty`, so the exact line varies with the
+checkout:
+
 ```
-# wirelogd -h
+# ./wirelogd -version
+wirelogd version 3dc8eeb
+```
+
+Help and version run without WireGuard query permissions and without opening
+the log destination (#24).
+
+The full flag reference:
+
+```
+# ./wirelogd -h
 Usage of ./wirelogd:
   -config string
         path to JSON configuration file
@@ -74,71 +112,153 @@ Usage of ./wirelogd:
   -log-format string
         logging format, could be "json" or "text" (default "json")
   -refresh int
-        refresh interval in seconds
+        refresh interval in seconds (default 5s)
   -timeout int
-        handshake suppression threshold in seconds
+        handshake suppression threshold in seconds (default 300s)
   -version
         show version
 ```
 
-`-version` prints the version embedded at build time; `just build` stamps it
-from `git describe`:
-
-```
-# wirelogd -version
-wirelogd version 4501768
-```
-
-Help and version run without WireGuard query permissions and without opening
-the log destination (#24).
+With the packaged unit's sandboxing in mind for `-log-destination`:
+`ProtectSystem=full` makes `/usr` and `/etc` read-only,
+`PrivateTmp=yes` redirects `/tmp` and `/var/tmp` to per-service
+directories, and `ProtectHome=yes` hides `/home`, `/root` and
+`/run/user`. A file log destination must therefore live somewhere the
+service can write and still see — under `/var`, for example, with
+permissions for the `wirelogd` account. The daemon aborts at startup
+when it cannot open its log destination, so the default `stdout` (JSON
+Lines into the journal) is the supported setup for the packaged
+service.
 
 ## Installation
 
-### Build from source
+### Sources
+
+Build the binary first, then run the install recipe as root:
 
 ```
-$ git clone <repo-url> <dest-path>
-$ cd <dest-path>
 $ just build
+$ sudo just install          # default prefix: /usr/local
+$ sudo just install /usr     # the prefix is positional
 ```
 
-`just build` produces `./wirelogd`; building itself needs no WireGuard
-permissions.
+The prefix must be a non-empty absolute path built from letters, digits
+and the characters `/ . _ + -`, and it must not be `/` itself or start
+with `//`; the recipes reject anything else with an error before
+touching the system. The prefix is interpolated into shell code, a sed
+replacement and the unit's `ExecStart` line, so whitespace
+(`wire log`), metacharacters (`a&b`), an empty value or a relative path
+would otherwise corrupt the installation or produce a unit systemd
+rejects, and a `/` or `//bin` prefix resolves into the distribution's
+merged `/usr` tree (`//bin` is `/usr/bin`), writing over or deleting
+package-managed files. The unit's `ProtectHome=yes` and
+`PrivateTmp=yes` also hide `/home`, `/root` and `/run/user` and give
+the service a private `/tmp` and `/var/tmp` (the host's are invisible
+to it), so while a prefix under those trees is accepted, the service
+cannot execute the binary from there — keep source-install prefixes
+under `/usr`, `/opt` or similar trees.
 
-### Install from source
+The recipe installs the built executable, the manual page, the sample
+configuration and the systemd unit, creates the `wirelogd` system
+account when missing (adopting a pre-existing `wirelogd` account or
+group of the same name), bootstraps the live configuration, and, when
+systemd runs as PID 1, enables and starts the service:
 
-`just install` installs the executable, the sample configuration, the
-manual page and the systemd unit. It uses the existing build product: the
-recipe stops and asks for `just build` first when the binary is missing.
-The executable, the sample configuration and the manual page go under the
-default prefix, or a custom prefix passed to the recipe, while the unit
-always goes to `/etc/systemd/system`, which every systemd searches
-independently of the prefix, with `ExecStart` rendered for the chosen
-prefix (#26). The live configuration `/etc/wirelogd/wirelogd.json` is
-created from the sample only when absent, so re-installing or upgrading
-preserves it. A fresh installation and an upgrade on a supported Debian
-system succeed without `/etc/wireguard`, without `setfacl` and without a
-pre-existing service account (#26).
+| Artifact | Path (default prefix) |
+| --- | --- |
+| executable | `/usr/local/bin/wirelogd` |
+| manual page | `/usr/local/share/man/man1/wirelogd.1` |
+| sample configuration | `/usr/local/share/wirelogd/config.json` |
+| systemd unit | `/etc/systemd/system/wirelogd.service` |
 
-### systemd service
+The unit always goes to `/etc/systemd/system`, which every systemd searches
+independently of the prefix; its `ExecStart` is rendered for the chosen
+prefix, and the other artifacts move with it. Note that
+`systemctl enable --now` starts the unit only when it is not already
+active: re-running the recipe or switching prefixes does not restart a
+running service, so the old executable keeps running until you run
+`systemctl restart wirelogd` (the verification doc records the
+`MainPID` procedure that proves the switch).
 
-The service runs as a dedicated `wirelogd` account with the required Linux
-kernel query permission — the shipped unit grants `CAP_NET_ADMIN`, which the
-kernel's `WG_CMD_GET_DEVICE` operation is governed by ([kernel query
-permissions](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireguard/netlink.c#L610-L634)).
-Installation needs neither the old sudoers snippet nor read access to the
-WireGuard key configuration under `/etc/wireguard`, and the service
-environment keeps raw Netlink debug output out of the logs (#26).
+The live configuration is `/etc/wirelogd/wirelogd.json`. It is created
+only when absent — a dangling symlink in its place counts as present
+and is never replaced — and never overwritten, so re-installing or
+upgrading preserves local configuration. An installation made with the
+old layout — whose unit read `/etc/wirelogd/config.json` as its live
+configuration — is migrated on the next `just install`: that file is
+adopted as the live configuration when no live file exists yet,
+keeping its own permissions and ownership (`cp -p`), and the mode of an
+existing `/etc/wirelogd` directory is left untouched. The sample
+itself is refreshed on re-install, so new defaults stay visible.
 
-Under systemd the daemon's stdout JSON Lines arrive in the journal.
-`journalctl -u wirelogd.service -f -o cat` streams each record as one line.
+`just uninstall` removes the installed files, including the unit
+file — with or without a running systemd manager. Stopping and
+disabling the service happens only when systemd runs as PID 1:
+without a manager there is nothing to stop or disable, and a wants
+symlink left by an earlier enable may remain on disk under
+`/etc/systemd/system/multi-user.target.wants/`; it points at the
+removed unit, so it changes nothing, but delete it manually to leave
+no trace. Pass the same prefix you installed with
+(`just uninstall /opt/wl`). It preserves the service account and the
+live configuration.
 
 ### Debian package
 
-`.goreleaser.yml` packages a `deb` carrying the same artifacts under their
-packaged paths — `/usr/bin/wirelogd`, `/etc/wirelogd/config.json`,
-`/lib/systemd/system/wirelogd.service` and
-`/usr/share/man/man1/wirelogd.1` — for Linux `amd64` and `arm64`.
+The Debian package ships the executable to `/usr/bin/wirelogd`, the unit
+to `/lib/systemd/system/wirelogd.service`, the manual page to
+`/usr/share/man/man1/wirelogd.1` and the sample configuration to
+`/usr/share/wirelogd/config.json`. The post-install script creates the
+`wirelogd` system account and its group, adopting a pre-existing account
+or group of the same name instead of failing, and bootstraps
+`/etc/wirelogd/wirelogd.json` from the sample on first install.
+
+On first install the unit is enabled through `deb-systemd-helper`: it
+applies the preset policy when a `systemctl` is available (without one
+it enables unconditionally), records its state and runs even without a
+systemd manager. The service is started through `deb-systemd-invoke`,
+which the `policy-rc.d` policy can veto and which only acts when
+systemd runs as PID 1 (inside stock Debian containers that policy
+denies the start by design).
+
+Upgrades from the old layout — whose live configuration lived in
+`/etc/wirelogd/config.json` as a regular package file — migrate that
+file to `/etc/wirelogd/wirelogd.json`: the preinst stages a copy under
+`/var/lib/wirelogd` while the old file still exists (the unpack of the
+new version deletes the old path, with no new package file written in
+its place), and the postinst lands the staged copy only when no live
+configuration exists, keeping the file's own permissions and
+ownership. If the unpack fails, the postrm `abort-upgrade` discards
+the stage and a retry re-captures the old file as it is then, so a
+half-finished upgrade never shadows edits the administrator made in
+the meantime; an administrator-provided live file always wins. The
+packaged sample under `/usr/share` refreshes on every upgrade; the
+live configuration is never touched again.
+
+An upgrade never re-applies the preset policy: the enable state the
+administrator left on disk — the unit's wants symlink — is kept exactly
+as-is and only registered with `deb-systemd-helper update-state`, so
+later helper invocations honour the disk state instead of the preset
+(disabling between the unpack and the configure sticks, and so does
+enabling). The service restart goes through `deb-systemd-invoke
+try-restart`, which only acts when systemd runs as PID 1, can be
+vetoed by `policy-rc.d`, and only restarts a service that is running:
+a stopped service stays stopped, and a disabled but running service
+restarts like any other running service. The maintainer scripts
+tolerate failures of the reload, state-registration and restart steps
+(`|| true`) so a failed helper never fails the configure — confirm the
+running state through the journal after upgrading.
+
+Neither installation path requires `/etc/wireguard`, `setfacl` or a
+sudoers rule: the daemon queries the kernel over Netlink as the dedicated
+`wirelogd` account, and the unit grants it exactly `CAP_NET_ADMIN` through
+ambient capabilities.
+
+> **Never set `NLDEBUG` for a production service.** A non-empty `NLDEBUG`
+> turns on raw Netlink debug logging that dumps WireGuard key material to
+> stderr. While the unit's `UnsetEnvironment=NLDEBUG` is in effect, the
+> journal never receives raw Netlink traffic from this service; a process
+> started outside the unit, or a unit copy without that directive, does
+> not get the guarantee.
 
 ## Configuration
 
@@ -168,9 +288,10 @@ Configuration precedence is, by lowest (most easily overridden) to highest
 - command-line arguments passed explicitly
 
 A configuration file that cannot be read or parsed is a startup error, and
-an invalid or overflowing duration produces a clear startup error (#24); a
-suppression threshold whose conversion to nanoseconds would overflow is
-rejected before the daemon starts monitoring.
+an invalid or overflowing duration produces a clear startup error (#24):
+the refresh interval must be at least 1 second, and neither the interval
+nor the suppression threshold may overflow the conversion to nanoseconds —
+both are rejected before the daemon starts monitoring.
 
 ## Output and destinations
 
@@ -182,6 +303,13 @@ rejected before the daemon starts monitoring.
   consumers that need every stdout line parseable should send the general
   log to syslog or a file path, and select records by their `event` key
   (see `docs/audit-events.md`).
+- Under systemd the daemon's stdout JSON Lines arrive in the journal.
+  `journalctl -u wirelogd.service -f -o cat` streams each record as one
+  line. `-o cat` prints each journal message's text and `-u` selects every
+  message of the unit, so general log lines (under the default shared
+  stdout), stderr diagnostics and systemd's own service messages can
+  appear too: an audit consumer should skip lines it cannot parse and
+  select records by their `event` and `schema_version` keys.
 - Retention, rotation, indexing, forwarding and access control are
   deployment responsibilities: wirelogd only writes the records and leaves
   storage to journald, rsyslog or a log shipper. The journal's own retention
@@ -190,23 +318,29 @@ rejected before the daemon starts monitoring.
 
 ## Security notes
 
-- No key material appears in any output. The projected snapshot has no
-  fields for interface private keys or peer preshared keys, so no code path
-  can serialize them. Failed queries are reported with the fixed
-  classification `query_failed`, never with error text, which could
-  otherwise quote raw control responses.
+- No private key material appears in any output. The projected snapshot has
+  no fields for interface private keys or peer preshared keys, so no code
+  path can serialize them; peer public keys do appear — they are the
+  records' peer identity — in audit records and the debug dump alike.
+  Failed queries are reported with the fixed classification
+  `query_failed`, never with error text, which could otherwise quote raw
+  control responses.
 - Debug logging (`-debug`) dumps the projected snapshot — interface name,
   public key, endpoint, allowed CIDRs and handshake time only — to the
   general log.
 - **Never set `NLDEBUG` on a production daemon.** The WireGuard query goes
   through the `github.com/mdlayher/netlink` package underneath wgctrl-go,
-  which parses a non-empty `NLDEBUG` environment variable and then logs
-  every Netlink message, payload included, to standard error. WireGuard
+  which reads `NLDEBUG` as debug arguments: a non-empty value enables the
+  netlink debugger at level 1 — the level that logs every Netlink message,
+  payload included, to standard error — while `NLDEBUG=level=0` enables
+  the debugger at level 0 and suppresses the message dumps. WireGuard
   device dumps can carry the interface private key and per-peer preshared
   keys, so `NLDEBUG` output is secret-bearing: keep it access-restricted,
   destroy it, and never forward it to the journal or a log shipper. The
-  dependency baseline (#25) records the hazard, and deployment verification
-  (#26) checks that the service environment does not set `NLDEBUG`.
+  shipped unit removes `NLDEBUG` from the service environment with
+  `UnsetEnvironment=NLDEBUG` (#26); a process started outside that unit
+  gets no such guarantee. The dependency baseline (#25) records the
+  hazard.
 
 ## Supported platforms
 

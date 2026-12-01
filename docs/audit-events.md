@@ -57,9 +57,11 @@ a handshake the kernel stamped at `00:39:47.386248462`, and the poll that
 reported it sampled its observation clock at `00:39:47.390013919` — about
 four milliseconds later, because the kernel stamps the handshake and the
 daemon samples its observation clock separately. The second record is the
-same peer after the kernel rekeyed its session about 121 seconds later: the
-gap exceeds the 5-second threshold, so the handshake was recorded again
-with `reason` `after_handshake_gap`.
+same peer about 121 seconds later, when the session had been rekeyed — a
+cadence consistent with WireGuard's routine rekeying, whose direction the
+record does not reveal. The gap exceeds the experiment's 5-second
+threshold, so the handshake was recorded again with `reason`
+`after_handshake_gap`.
 
 ### `peer_handshake_anomaly`
 
@@ -82,7 +84,8 @@ baseline, so later handshakes are recorded normally.
 
 A WireGuard query failed: monitoring is interrupted and peer state is
 retained until a snapshot succeeds again. One record is written per
-failed poll attempt.
+failed poll attempt. The example shows the record shape with the unit
+tests' assertion values, not a captured run:
 
 | Field | Meaning |
 | ----- | ------- |
@@ -100,7 +103,8 @@ failed poll attempt.
 The first successful snapshot after one or more failed queries. The
 handshake events from that snapshot carry `after_observation_gap`:
 `true`, because handshakes during the interruption may have been
-coalesced or missed.
+coalesced or missed. Like the interrupted example above, the record
+below shows the unit tests' assertion values:
 
 | Field | Meaning |
 | ----- | ------- |
@@ -133,14 +137,18 @@ in any output. Wirelogd therefore does not record why a query failed;
 diagnose the query with `wg` itself.
 
 One environment variable can defeat the exclusion in practice: a
-non-empty `NLDEBUG` makes the netlink layer underneath the WireGuard
-query log every netlink message, payload included, to standard error,
-and WireGuard device dumps can carry the interface private key and peer
-preshared keys. Never set `NLDEBUG` on a production daemon, and treat
-any output produced with it as secret-bearing: restrict access,
-destroy it, and do not forward it to the journal or a log shipper. The
-dependency baseline (#25) records the hazard; deployment verification
-(#26) checks that the service environment does not set it.
+non-empty `NLDEBUG` enables the netlink debugger underneath the
+WireGuard query at level 1 — the level that logs every netlink message,
+payload included, to standard error — while `NLDEBUG=level=0` enables
+the debugger at level 0 and suppresses the message dumps. WireGuard
+device dumps can carry the interface private key and peer preshared
+keys. Never set `NLDEBUG` on a production daemon, and treat any output
+produced with it as secret-bearing: restrict access, destroy it, and
+do not forward it to the journal or a log shipper. The shipped unit
+removes `NLDEBUG` from the service environment with
+`UnsetEnvironment=NLDEBUG` (#26); a process started outside that unit
+gets no such guarantee. The dependency baseline (#25) records the
+hazard.
 
 ## Write failures
 
@@ -207,9 +215,13 @@ keep draining stdout.
   send the general log elsewhere with `-log-destination syslog` or
   a file path and keep stdout purely audit records.
 - Under systemd the journal receives the stdout JSON Lines. Read them back
-  with `journalctl -u wirelogd.service -f -o cat`, which prints only each
-  record's text, one record per line. The journal's own retention and rate
-  limits are configured in journald.conf.
+  with `journalctl -u wirelogd.service -f -o cat`, which prints each
+  journal message's text, one message per line; `-u` selects every message
+  of the unit, so general log lines (under the default shared stdout),
+  stderr diagnostics and systemd's own service messages can appear too.
+  An audit consumer should skip lines it cannot parse and select records
+  by their `event` and `schema_version` keys. The journal's own retention
+  and rate limits are configured in journald.conf.
 - Retention, rotation, indexing, forwarding and access control are owned
   by the deployment environment (journald, rsyslog or a log shipper).
   Wirelogd does not rotate, index or forward anything.
@@ -218,20 +230,28 @@ keep draining stdout.
 
 Previous releases reported peer activity as slog records whose `peer`
 attribute held the peer data escaped inside a JSON string, with a
-`state` of `active` or `inactive`:
+`state` of `active` or `inactive`. The old record below is a format
+illustration: the `...` values stand for the real key and endpoint
+elided here, and the timestamp comes from the old documentation's
+example:
 
 ```json
 {"level":"info","peer":"{\"interface\":\"wg0\",\"public_key\":\"...\",\"endpoint\":\"...\",\"allowed_ips\":[\"192.0.2.10\",\"2001:db8:10::2\"]}","state":"active","time":"2022-06-12T11:28:01+02:00"}
 ```
 
-The same peer activity is now one self-contained JSON object per line:
+In the first-release schema the same activity is one self-contained JSON
+object per line. The two records are a schema comparison, not one
+captured run converted; the new-format record below shows the shape with
+the unit tests' assertion values:
 
 ```json
 {"schema_version":1,"event":"peer_handshake_observed","reason":"after_handshake_gap","interface":"wg0","peer_public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","handshake_at":"2025-01-01T00:01:30.123456789Z","observed_at":"2025-01-01T00:01:35.987654321Z","endpoint_observed":"[2001:db8::1]:51820","allowed_ips":["192.0.2.0/24","2001:db8:10::/64"],"after_observation_gap":true}
 ```
 
-Gate parsing on `schema_version`: version `1` is the first-release schema,
-and the record fields are subject to change only with a new version.
+Select a parsing mode by `schema_version` and read it before any other
+field: version `1` is the first-release schema, which the first release
+may still change (#23); a consumer should follow the version rather
+than assume a fixed field set.
 
 The first release replaces that output (#23):
 

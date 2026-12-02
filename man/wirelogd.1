@@ -1,9 +1,9 @@
 .nh
-.TH "WIRELOGD" "1" "Apr 2023" "" ""
+.TH "WIRELOGD" "1" "Dec 2026" "" ""
 
 .SH NAME
 .PP
-wirelogd - Wirelogd is a logging daemon for WireGuard.
+wirelogd - WireGuard peer handshake audit daemon
 
 
 .SH SYNOPSIS
@@ -13,34 +13,147 @@ wirelogd - Wirelogd is a logging daemon for WireGuard.
 
 .SH DESCRIPTION
 .PP
-Wirelogd is a logging daemon for WireGuard.
+Wirelogd is a logging daemon for WireGuard. WireGuard does not log the state
+of its peers and, being UDP based, has no concept of connection state, so
+Wirelogd audits peer activity through the latest completed handshake: the
+kernel records a handshake time only once a handshake completes, and RX/TX
+traffic counters do not participate in any decision.
+.PP
+Only the first observation of a valid handshake and a handshake that follows
+a gap longer than the suppression threshold (default 300 seconds) are
+reported. The first successful snapshot after startup establishes the
+baselines and emits no handshake events: a handshake already visible there
+is not reported, though a clearly future timestamp is reported as an
+anomaly even in that snapshot, and a query failure before it still writes
+the interruption and resumption records. A snapshot carries each peer's
+latest handshake, so several handshakes between two polls coalesce into
+one timestamp, and short reconnections within the threshold may be
+suppressed. The kernel does not report who initiated a handshake, and
+disconnects are not reported either.
+.PP
+An event's handshake timestamp is retained for deduplication when the event
+is selected, before the stdout write is attempted. Even a gap longer than
+the threshold can be deduplicated if that timestamp is still retained; a
+failed write can therefore leave an event missing without a later retry.
+The endpoint and allowed networks come from the current Devices() query's
+snapshot. The daemon samples observed_at after Devices() succeeds, not at
+the exact time the kernel obtained the endpoint; these fields need not
+describe the handshake moment.
+.PP
+Audit records are written to the daemon's standard output as JSON Lines,
+one JSON object per line, whatever the configured log destination and
+format; the general log follows \fB-log-destination\fP and
+\fB-log-format\fP. See docs/audit-events.md in the wirelogd source for the
+record schema, worked examples and the migration guide from the old JSON
+format.
 
 
 .SH OPTIONS
 .PP
 \fB-config\fP=""
-	path to JSON configuration file
+  path to JSON configuration file
 
 .PP
 \fB-debug\fP[=false]
-	enable debug logging
+  enable debug logging; dumps the projected snapshot to the general log (interface name, peer public key, endpoint, allowed CIDRs and handshake time; interface private keys and peer preshared keys are never read into the snapshot)
 
 .PP
-\fB-log-destination\fP=""
-	logging destination, could be "stdout", "syslog" or a file path (default "stdout")
+\fB-log-destination\fP=DEST
+  logging destination, could be "stdout", "syslog" or a file path (default "stdout")
 
 .PP
-\fB-log-format\fP=""
-	logging format, could be "json" or "text" (default "json")
+\fB-log-format\fP=FORMAT
+  logging format, could be "json" or "text" (default "json")
 
 .PP
-\fB-help\fP[=false]
-	help for wirelogd
+\fB-refresh\fP=SECONDS
+  refresh interval in seconds (default 5)
 
 .PP
-\fB-refresh\fP=0
-	refresh interval in seconds
+\fB-timeout\fP=SECONDS
+  handshake suppression threshold in seconds (default 300)
 
 .PP
-\fB-timeout\fP=0
-	wireguard handshake timeout in seconds
+\fB-version\fP[=false]
+  show version and exit
+
+.SH CONFIGURATION
+.PP
+A JSON configuration file can be passed with \fB-config\fP. Keys absent from
+the file keep their built-in defaults: debug (false), log_destination
+("stdout"), log_format ("json"), refresh (5) and timeout (300).
+Hard-coded defaults are overridden by the configuration file, and
+explicitly passed flags override the file. A configuration file that
+cannot be read or parsed is a startup error, and an invalid or
+overflowing duration produces a startup error before monitoring starts:
+the refresh interval must be at least 1 second, and neither the
+interval nor the suppression threshold may overflow the conversion to
+nanoseconds.
+
+.SH FILES
+.PP
+/etc/wirelogd/wirelogd.json
+live configuration file read by the shipped systemd unit. Created only
+when absent and never overwritten, so re-installing or upgrading
+preserves it; an installation from the old layout, whose live
+configuration was /etc/wirelogd/config.json, has that file copied to the
+new path when absent, keeping its permissions and ownership. On Debian
+upgrade the old file is staged before unpack removes the old path
+
+.PP
+/usr/share/wirelogd/config.json
+sample configuration the Debian package ships, from contrib/config.json
+in the wirelogd source; dpkg refreshes it on upgrades, and it bootstraps
+the live configuration on first install when no live file exists
+
+.SH SIGNALS
+.PP
+Once #24 is integrated, SIGINT and SIGTERM stop scheduling and let the
+daemon shut down, releasing its resources. While the general log destination
+is still opening, either signal can exit with status 0 before any daemon
+records are written. After the open completes, a stop signal stops the next
+round from being scheduled; the query already in flight is waited for (the
+WireGuard query cannot be cancelled and the polling loop sets no timeout on
+it), and that round's records are attempted before the log destination is
+closed. A genuinely stuck kernel dump would delay shutdown until it returns.
+Blocked audit writes, synchronous general log writes, and stderr diagnostics
+can also delay shutdown until they return. Audit write errors are reported
+on stderr on a best-effort basis.
+
+.SH ENVIRONMENT
+.PP
+Never set \fBNLDEBUG\fP on a production daemon. A non-empty NLDEBUG enables
+the netlink debugger used for the WireGuard query, defaulting to level 1;
+the level can be overridden. Level 1 or higher can write raw netlink
+payloads to standard error, while NLDEBUG=level=0 suppresses the message
+dumps. WireGuard device dumps can carry the interface private key
+and peer preshared keys, so the output is secret-bearing: keep it
+access-restricted, destroy it, and do not forward it to the journal or a
+log shipper. The shipped unit removes NLDEBUG from the service
+environment with UnsetEnvironment=NLDEBUG; a process started outside
+that unit gets no such guarantee.
+
+.SH SYSTEMD
+.PP
+The shipped unit runs the daemon as a dedicated wirelogd account granted
+CAP_NET_ADMIN, the Linux kernel query permission, with
+ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/wirelogd.json (a source
+install renders the chosen prefix into ExecStart), and it removes NLDEBUG
+from the service environment with UnsetEnvironment=NLDEBUG. The daemon's
+stdout JSON Lines arrive in the journal; journalctl -u wirelogd.service
+-f -o cat prints each journal message on a line. Journald's LineMax=
+(default 48 KiB) can split a long stdout record across messages; skipping
+unparseable fragments can lose audit records. Configure the limit and
+collection strategy for the largest expected records. The unit's other
+messages can appear too; filter identified non-audit messages and select
+records by event and schema_version. Monitor and handle unparseable messages
+as possible fragments or lost records rather than silently discarding them.
+Retention, rotation, indexing, forwarding and access control belong to
+the deployment environment.
+
+.SH SEE ALSO
+.PP
+\fBwg\fP(8), \fBjournalctl\fP(1), \fBsystemd\fP(1)
+.PP
+docs/audit-events.md in the wirelogd source: the audit record schema,
+worked examples and the log migration guide.

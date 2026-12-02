@@ -33,14 +33,35 @@ One handshake worth auditing.
 | `interface` | WireGuard interface name. |
 | `peer_public_key` | Peer public key in base64. |
 | `handshake_at` | The kernel's handshake timestamp at full precision. |
-| `observed_at` | When the snapshot reporting the handshake was taken. |
-| `endpoint_observed` | The peer's endpoint at observation time, UDP address form (IPv6 stays bracketed). Omitted when the peer has no endpoint. |
-| `allowed_ips` | The peer's allowed networks as complete CIDR strings, prefix length included. Omitted when the peer has none. |
-| `after_observation_gap` | `true` when failed queries happened between the previous successful snapshot and this one. Omitted when false. |
+| `observed_at` | The daemon's clock sampled after the `Devices()` query returned successfully. |
+| `endpoint_observed` | The peer's endpoint from that query's snapshot, in UDP address form (IPv6 stays bracketed). Omitted when the peer has no endpoint. The wgctrl-go Linux parser drops the zone of IPv6 link-local endpoints. |
+| `allowed_ips` | The peer's allowed networks from that query's snapshot, as complete CIDR strings, prefix length included. Omitted when the peer has none. |
+| `after_observation_gap` | `true` when detected query failures happened between the previous successful snapshot and this one. Omitted when false; an unreported truncated dump does not set it. |
 
-An absent `endpoint_observed` or `allowed_ips` means the peer had no
-endpoint or no allowed networks at observation time; it is not an
-unknown value.
+An absent `endpoint_observed` or `allowed_ips` means the query's snapshot
+reported no endpoint or no allowed networks for the peer; it is not an
+unknown value. These fields need not reflect the handshake moment, and
+`observed_at` is not the exact time the kernel obtained the endpoint.
+
+The two records below were captured from a live run on a setup with two
+kernel WireGuard interfaces; both records are from the wg0 interface, and
+the suppression threshold was lowered to 5 seconds. The observed handshake
+timestamps are about 121 seconds apart, producing a gap event:
+
+```json
+{"schema_version":1,"event":"peer_handshake_observed","reason":"first_observed_handshake","interface":"wg0","peer_public_key":"NpmkklWMRlPLQr/cMPDHyk0rdZtgJcLe1UYy0Wshyi8=","handshake_at":"2026-12-01T00:39:47.386248462Z","observed_at":"2026-12-01T00:39:47.390013919Z","endpoint_observed":"127.0.0.1:20001","allowed_ips":["10.99.0.2/32"]}
+{"schema_version":1,"event":"peer_handshake_observed","reason":"after_handshake_gap","interface":"wg0","peer_public_key":"NpmkklWMRlPLQr/cMPDHyk0rdZtgJcLe1UYy0Wshyi8=","handshake_at":"2026-12-01T00:41:48.248525629Z","observed_at":"2026-12-01T00:41:48.521907008Z","endpoint_observed":"127.0.0.1:20001","allowed_ips":["10.99.0.2/32"]}
+```
+
+Read the first record as: the peer `NpmkklW…` of interface `wg0` completed
+a handshake the kernel stamped at `00:39:47.386248462`, and the poll that
+reported it sampled its observation clock at `00:39:47.390013919` — about
+four milliseconds later, because the kernel stamps the handshake and the
+daemon samples its observation clock separately. The second record is the
+same peer about 121 seconds later, a cadence consistent with routine
+rekeying but not proof of its cause or direction. The observed gap exceeds
+the experiment's 5-second threshold, so the handshake was recorded again with `reason`
+`after_handshake_gap`.
 
 ### `peer_handshake_anomaly`
 
@@ -57,49 +78,78 @@ baseline, so later handshakes are recorded normally.
 | `peer_public_key` | Peer public key in base64. |
 | `handshake_at` | The anomalous observed timestamp. Omitted for `handshake_reset`, where the kernel reported no completed handshake at all. |
 | `baseline_at` | The baseline the anomaly replaced. Omitted when the peer had no baseline yet. |
-| `observed_at` | When the snapshot was taken. |
+| `observed_at` | The daemon's clock sampled after the `Devices()` query returned successfully. |
 
 ### `observation_interrupted`
 
 A WireGuard query failed: monitoring is interrupted and peer state is
 retained until a snapshot succeeds again. One record is written per
-failed poll attempt.
+failed poll attempt. The example shows the record shape with the unit
+tests' assertion values, not a captured run:
 
 | Field | Meaning |
 | ----- | ------- |
 | `schema_version` | Schema version, currently `1`. |
 | `event` | `observation_interrupted`. |
 | `observed_at` | When the failure was observed. |
-| `error` | The fixed classification `query_failed`, never the error text: a wgctrl error chain can quote a raw control response verbatim, and those are excluded from every output. |
+| `error` | The fixed classification `query_failed`, never the error text: a wgctrl error chain can quote a raw control response verbatim, which Wirelogd excludes from its own audit and general logs. |
+
+```json
+{"schema_version":1,"event":"observation_interrupted","observed_at":"2025-01-01T00:02:00Z","error":"query_failed"}
+```
 
 ### `observation_resumed`
 
 The first successful snapshot after one or more failed queries. The
 handshake events from that snapshot carry `after_observation_gap`:
 `true`, because handshakes during the interruption may have been
-coalesced or missed.
+coalesced or missed. Like the interrupted example above, the record
+below shows the unit tests' assertion values:
 
 | Field | Meaning |
 | ----- | ------- |
 | `schema_version` | Schema version, currently `1`. |
 | `event` | `observation_resumed`. |
-| `observed_at` | When the resuming snapshot was taken. |
+| `observed_at` | The daemon's clock sampled after the resuming `Devices()` query returned successfully. |
+
+```json
+{"schema_version":1,"event":"observation_resumed","observed_at":"2025-01-01T00:03:00Z"}
+```
+
+Together the two example records above read as: a query failed at
+`00:02:00`, monitoring was interrupted, and the first successful snapshot
+afterwards resumed it at `00:03:00`.
 
 ## Field policy
 
-Records contain only the fields listed above. Private keys, preshared
-keys and raw control responses never appear: the projected snapshot
-has no fields for them, so no code path can serialize them. The debug
-dump of the full peer snapshot is marshaled only when debug logging is
+Records contain only the fields listed above. Wirelogd's own audit,
+general log and projected debug output exclude interface private keys,
+peer preshared keys and raw control responses: the projected snapshot
+has no fields for them. The debug dump of the full peer snapshot is
+marshaled only when debug logging is
 enabled (`-debug`), and it carries only the interface name, public
 key, endpoint, allowed CIDRs and handshake timestamp.
 
 Failed queries get the same exclusion at their boundary: the
 `observation_interrupted` record and the general log's
 `WireGuard query failed` line both carry the fixed classification
-`query_failed`, never the error text — the error text never appears
-in any output. Wirelogd therefore does not record why a query failed;
-diagnose the query with `wg` itself.
+`query_failed`, never the error text — Wirelogd's own logs and audit
+records do not include that error text. Wirelogd therefore does not record
+why a query failed; diagnose the query with `wg` itself.
+
+One environment variable can defeat the exclusion in practice: a
+non-empty `NLDEBUG` enables the netlink debugger underneath the
+WireGuard query, defaulting to level 1; the level can be overridden.
+Level 1 or higher can write raw netlink payloads to standard error,
+while `NLDEBUG=level=0` suppresses the message dumps. WireGuard
+device dumps can carry the interface private key and peer preshared
+keys. Never set `NLDEBUG` on a production daemon, and treat any output
+produced with it as secret-bearing: restrict access, destroy it, and
+do not forward it to the journal or a log shipper. The shipped unit
+removes `NLDEBUG` from the service environment with
+`UnsetEnvironment=NLDEBUG` (#26); a process started outside that unit
+gets no such guarantee. The dependency baseline (#25) records the
+hazard.
 
 ## Write failures
 
@@ -116,6 +166,11 @@ boundary write succeeds again; the next record then starts on the
 new line that write created. A write that fails before accepting any
 byte leaves nothing on the stream: no blank line is inserted.
 
+The state model retains a handshake timestamp when it selects an event,
+before attempting the stdout write. If that write fails, the missing
+event may not be retried: a later observation of the same timestamp can
+be deduplicated while it remains in the peer's retained history.
+
 Each failed write is reported once on standard error as one
 plain-text line naming the record kind and the error — best effort:
 if stderr is broken as well, there is nowhere left to report and the
@@ -126,15 +181,20 @@ line is dropped. For example:
 The report goes to stderr directly, not through the general log
 destination: every `-log-destination` may be the same broken stdout
 the audit write failed on, so the report cannot depend on the general
-log writer succeeding. Standard error carries diagnostics only.
+log writer succeeding. Wirelogd writes these diagnostics to standard
+error; dependency debug output can also appear there if enabled.
 
 Broken pipes do not kill the daemon: SIGPIPE is ignored, so a write
 to a pipe without a reader returns `EPIPE` to the writer — reported
 like any write error — instead of terminating the process. A full
 pipe with a live reader behaves differently: the write blocks until
 the consumer drains the pipe, no error is returned and nothing is
-reported, and the daemon then waits on that write. Consumers should
-keep draining stdout.
+reported, and the daemon then waits on that write. Once #24's orderly
+shutdown is integrated, a stop signal also waits for the blocked audit
+write to return. Synchronous general log writes and stderr diagnostics can
+block shutdown too. While the general log destination is still opening,
+SIGINT or SIGTERM can instead exit with status 0 before daemon records are
+written. Consumers should keep draining stdout and other output destinations.
 
 ## Destinations and modes
 
@@ -165,32 +225,68 @@ keep draining stdout.
   line as JSON will trip on the text lines. Audit consumers should
   send the general log elsewhere with `-log-destination syslog` or
   a file path and keep stdout purely audit records.
-- Retention, rotation, indexing and forwarding are owned by the
-  deployment environment (journald, rsyslog or a log shipper).
+- Under systemd the journal receives the stdout JSON Lines. Read them back
+  with `journalctl -u wirelogd.service -f -o cat`, which prints each
+  journal message's text, one message per line; `-u` selects every message
+  of the unit, so general log lines (under the default shared stdout),
+  stderr diagnostics and systemd's own service messages can appear too.
+  Journald's `LineMax=` can split a long stdout record across messages
+  (default 48 KiB); skipping unparseable fragments can lose an audit record.
+  Configure the limit and collection strategy for the largest expected
+  records. Filter identified non-audit messages and select records by their
+  `event` and `schema_version` keys; monitor and handle unparseable messages
+  as possible fragments or lost records instead of silently discarding them.
+  The journal's retention and rate limits are configured in journald.conf.
+- Retention, rotation, indexing, forwarding and access control are owned
+  by the deployment environment (journald, rsyslog or a log shipper).
   Wirelogd does not rotate, index or forward anything.
 
 ## Migrating old JSON consumers
 
 Previous releases reported peer activity as slog records whose `peer`
 attribute held the peer data escaped inside a JSON string, with a
-`state` of `active` or `inactive`:
+`state` of `active` or `inactive`. The old record below is a format
+illustration: the `...` values stand for the real key and endpoint
+elided here, and the timestamp comes from the old documentation's
+example:
 
 ```json
 {"level":"info","peer":"{\"interface\":\"wg0\",\"public_key\":\"...\",\"endpoint\":\"...\",\"allowed_ips\":[\"192.0.2.10\",\"2001:db8:10::2\"]}","state":"active","time":"2022-06-12T11:28:01+02:00"}
 ```
+
+In the first-release schema the same activity is one self-contained JSON
+object per line. The two records are a schema comparison, not one
+captured run converted; the new-format record below shows the shape with
+the unit tests' assertion values:
+
+```json
+{"schema_version":1,"event":"peer_handshake_observed","reason":"after_handshake_gap","interface":"wg0","peer_public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","handshake_at":"2025-01-01T00:01:30.123456789Z","observed_at":"2025-01-01T00:01:35.987654321Z","endpoint_observed":"[2001:db8::1]:51820","allowed_ips":["192.0.2.0/24","2001:db8:10::/64"],"after_observation_gap":true}
+```
+
+Select a parsing mode by `schema_version` and read it before any other
+field: version `1` is the first-release schema, which the first release
+may still change (#23); a consumer should follow the version rather
+than assume a fixed field set.
 
 The first release replaces that output (#23):
 
 - Peer activity is now `peer_handshake_observed` records with the audit
   fields at the top level. There is no `state` field:
   classification moved to `reason`. A peer observed for the first
-  time reports `first_observed_handshake`, and a handshake that
-  follows a gap longer than the suppression threshold reports
-  `after_handshake_gap`. The first snapshot after startup only
-  establishes the baselines, so a handshake already visible there
-  produces no record; routine rekeys within the threshold are
-  likewise suppressed without one. Inactivity transitions are no
-  longer inferred: the last recorded `handshake_at` is the last
+  time with a valid handshake, or an already tracked peer changing from an
+  empty handshake to a valid one (including after a reset), reports
+  `first_observed_handshake`. An `after_handshake_gap` event requires a
+  gap longer than the suppression threshold, but that alone does not
+  guarantee an event: a timestamp previously selected for an event and still
+  retained for that peer is deduplicated, including after a backwards
+  timestamp rebases the comparison. Selection precedes the stdout write,
+  so a failed write can leave an event missing without a later retry. The
+  first snapshot after startup only establishes the baselines, so a
+  handshake already visible there
+  produces no handshake event. The baseline can still produce a future
+  timestamp anomaly or an observation-resumed diagnostic after failures;
+  routine rekeys within the threshold are likewise suppressed. Inactivity
+  transitions are no longer inferred: the last recorded `handshake_at` is the last
   handshake that met the audit conditions and was written, not the
   peer's latest handshake.
 - Field mapping: `peer.interface` maps to `interface`;
@@ -199,8 +295,8 @@ The first release replaces that output (#23):
   complete CIDRs instead of bare addresses). The old log `time` is a
   separate matter: it was the moment the log line was emitted, not a
   kernel handshake time, and it has no exact counterpart.
-  `observed_at`, the snapshot time, is the closest equivalent;
-  `handshake_at` is new information — the kernel's handshake
+  `observed_at`, sampled after the snapshot query succeeds, is the closest
+  equivalent; `handshake_at` is new information — the kernel's handshake
   timestamp, which the old output never carried.
 - Consumers that read peer activity from a `-log-destination syslog`
   or file destination must read stdout instead: audit records no

@@ -168,6 +168,22 @@ func TestProcessSnapshotFirstObservation(t *testing.T) {
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonFirstObservedHandshake, ts, ts)}, events)
 	})
 
+	t.Run("first observations carry the observed allowed networks", func(t *testing.T) {
+		t.Parallel()
+		tr := newHandshakeTracker(testThreshold)
+
+		tr.processSnapshot(testSnapshot(testEpoch))
+		ts := testEpoch.Add(10 * time.Second)
+		obs := testObservation(ifaceMain, keyA, ts)
+		obs.AllowedIPs = []string{"192.0.2.0/24", "2001:db8:10::/64"}
+		events, diags := tr.processSnapshot(testSnapshot(ts, obs))
+		assertDiagnosticsEqual(t, nil, diags)
+
+		want := expectedEvent(ifaceMain, keyA, reasonFirstObservedHandshake, ts, ts)
+		want.AllowedIPs = obs.AllowedIPs
+		assertEventsEqual(t, []handshakeEvent{want}, events)
+	})
+
 	t.Run("equal timestamps do not duplicate events", func(t *testing.T) {
 		t.Parallel()
 		tr := newHandshakeTracker(testThreshold)
@@ -747,6 +763,32 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
+}
+
+func TestObservationGapPending(t *testing.T) {
+	t.Parallel()
+	tr := newHandshakeTracker(testThreshold)
+
+	if tr.observationGapPending() {
+		t.Fatal("a fresh tracker has no pending observation gap")
+	}
+
+	tr.noteQueryFailure()
+	if !tr.observationGapPending() {
+		t.Fatal("a failed query leaves the observation gap pending")
+	}
+
+	// Consecutive failures keep the gap pending until a successful
+	// snapshot consumes it.
+	tr.noteQueryFailure()
+	if !tr.observationGapPending() {
+		t.Fatal("consecutive failed queries keep the observation gap pending")
+	}
+
+	tr.processSnapshot(testSnapshot(testEpoch))
+	if tr.observationGapPending() {
+		t.Fatal("a successful snapshot clears the pending observation gap")
+	}
 }
 
 func TestEmittedDedupRetention(t *testing.T) {

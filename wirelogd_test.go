@@ -286,6 +286,7 @@ func TestRunDaemonStopsOnSignalAndClosesDestination(t *testing.T) {
 
 	cfg := defaultConfig()
 	cfg.LogDestination = dest
+	cfg.Refresh = 4 // Longer than the shutdown assertion below.
 
 	signals := make(chan os.Signal, 1)
 	queried := make(chan struct{}, 16)
@@ -317,14 +318,24 @@ func TestRunDaemonStopsOnSignalAndClosesDestination(t *testing.T) {
 		}))
 	}()
 
-	<-queried
+	select {
+	case <-queried:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runDaemon did not start its first query")
+	}
 	signals <- syscall.SIGTERM
 
 	var code int
 	select {
 	case code = <-exited:
-	case <-time.After(10 * time.Second):
-		t.Fatal("runDaemon did not return within 10 seconds of SIGTERM")
+	case <-time.After(2 * time.Second):
+		t.Error("runDaemon did not return within 2 seconds of SIGTERM")
+		// Bound the join even if a regression prevents shutdown entirely.
+		select {
+		case code = <-exited:
+		case <-time.After(6 * time.Second):
+			t.Fatal("runDaemon did not terminate during cleanup")
+		}
 	}
 	if code != 0 {
 		t.Fatalf("runDaemon exit code = %d, want 0", code)
@@ -348,6 +359,84 @@ func TestRunDaemonStopsOnSignalAndClosesDestination(t *testing.T) {
 	}
 	if !strings.Contains(log, `"msg":"stop wirelogd"`) {
 		t.Errorf("log destination misses the stop line: %q", log)
+	}
+}
+
+func TestRunDaemonSignalDuringQuery(t *testing.T) {
+	// Not parallel: runDaemon replaces the global logger.
+	previous := slog.Default()
+	defer slog.SetDefault(previous)
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.Refresh = 4
+			signals := make(chan os.Signal, 1)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			var calls atomic.Int32
+			query := func() (peerSnapshot, error) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					select {
+					case <-release:
+					case <-time.After(8 * time.Second):
+						return peerSnapshot{}, errors.New("test query was not released")
+					}
+				}
+				return testSnapshot(testEpoch), nil
+			}
+			open := func(wirelogdConfig) (*slog.Logger, io.Closer, error) {
+				return slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil
+			}
+			done := make(chan int, 1)
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				done <- runDaemon(cfg, signals, query, guardLogOpen(signals, open, func(int) { t.Error("startup guard exited") }))
+			}()
+			defer func() {
+				releaseOnce.Do(func() { close(release) })
+				select {
+				case signals <- sig:
+				default:
+				}
+				select {
+				case <-finished:
+				case <-time.After(6 * time.Second):
+					t.Error("daemon goroutine did not terminate during cleanup")
+				}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("first query did not start")
+			}
+			signals <- sig
+			// Observe the entire bounded interval before releasing the query.
+			select {
+			case <-done:
+				t.Fatal("daemon exited before the query was released")
+			case <-time.After(100 * time.Millisecond):
+			}
+			releaseOnce.Do(func() { close(release) })
+			select {
+			case code := <-done:
+				if code != 0 {
+					t.Errorf("exit code = %d, want 0", code)
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("daemon did not stop promptly after query completion")
+				select {
+				case <-done:
+				case <-time.After(6 * time.Second):
+					t.Fatal("daemon did not terminate during cleanup")
+				}
+			}
+			if got := calls.Load(); got != 1 {
+				t.Errorf("query calls = %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -414,8 +503,13 @@ func TestGuardLogOpenHandoffPreservesStop(t *testing.T) {
 				exited := make(chan int, 1)
 				open := func(wirelogdConfig) (*slog.Logger, io.Closer, error) {
 					signals <- sig
-					if code := <-exited; code != 0 {
-						t.Errorf("exit code = %d, want 0", code)
+					select {
+					case code := <-exited:
+						if code != 0 {
+							t.Errorf("exit code = %d, want 0", code)
+						}
+					case <-time.After(2 * time.Second):
+						t.Error("watcher did not exit before handoff")
 					}
 					return nil, nil, nil
 				}
@@ -436,11 +530,22 @@ func TestGuardLogOpenHandoffPreservesStop(t *testing.T) {
 				var exits atomic.Int32
 				open := func(wirelogdConfig) (*slog.Logger, io.Closer, error) {
 					signals <- sig
-					<-selected
+					select {
+					case <-selected:
+					case <-time.After(2 * time.Second):
+						t.Error("watcher did not select signal before handoff")
+					}
 					return nil, nil, nil
 				}
 				guard := guardLogOpenWithHooks(signals, open, func(int) { exits.Add(1) },
-					func() { close(selected); <-handoff }, func() { close(handoff) })
+					func() {
+						close(selected)
+						select {
+						case <-handoff:
+						case <-time.After(2 * time.Second):
+							t.Error("handoff did not complete after signal selection")
+						}
+					}, func() { close(handoff) })
 				if _, _, err := guard(defaultConfig()); err != nil {
 					t.Fatal(err)
 				}
@@ -887,7 +992,7 @@ func TestPollLoopShutdownWhileQueryInFlight(t *testing.T) {
 	}
 
 	var auditBuf bytes.Buffer
-	stop := make(chan struct{})
+	signals := make(chan os.Signal, 1)
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -908,13 +1013,13 @@ func TestPollLoopShutdownWhileQueryInFlight(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		loop.run(stop, nil)
+		loop.run(nil, signals)
 		close(done)
 	}()
 
 	<-entered
 	// The signal arrives while the query is in flight.
-	close(stop)
+	signals <- syscall.SIGTERM
 
 	// The loop must not return before the in-flight query completed:
 	// shutdown is orderly, not an abandonment.

@@ -134,7 +134,14 @@ like any write error — instead of terminating the process. A full
 pipe with a live reader behaves differently: the write blocks until
 the consumer drains the pipe, no error is returned and nothing is
 reported, and the daemon then waits on that write. Consumers should
-keep draining stdout.
+keep draining stdout. A blocked audit or general log write can also delay
+shutdown after SIGINT or SIGTERM.
+
+Shutdown waits for an in-flight WireGuard query to finish; wgctrl-go's
+query has no cancellation or deadline imposed by wirelogd. On Linux,
+wgctrl-go also queries userspace devices before wirelogd filters them out.
+An unresponsive userspace control socket can therefore delay shutdown even
+when only kernel devices are audited. There is no fixed shutdown deadline.
 
 ## Destinations and modes
 

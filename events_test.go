@@ -549,8 +549,7 @@ func TestEventWriterShortWriteKeepsNextRecordOnItsOwnLine(t *testing.T) {
 	// without its terminating newline. The recovery newline turns
 	// that prefix into one bad line a consumer can skip, so the
 	// next record still starts — and parses — on its own line.
-	var w shortWriteWriter
-	w.partial = true
+	w := scriptedWriter{script: []scriptedWrite{{accept: -2, err: io.ErrShortWrite}}}
 	audit := newEventWriter(&w)
 
 	first := handshakeEvent{
@@ -607,27 +606,6 @@ type errWriter struct {
 
 func (w errWriter) Write(p []byte) (int, error) {
 	return 0, w.err
-}
-
-// shortWriteWriter accepts only the first half of the write marked
-// partial and fails it with io.ErrShortWrite, standing in for a
-// destination that took part of a record before failing; every
-// later write succeeds in full.
-type shortWriteWriter struct {
-	buf     bytes.Buffer
-	partial bool
-}
-
-func (w *shortWriteWriter) Write(p []byte) (int, error) {
-	if w.partial {
-		w.partial = false
-		n := len(p) / 2
-		if _, err := w.buf.Write(p[:n]); err != nil {
-			return 0, err
-		}
-		return n, io.ErrShortWrite
-	}
-	return w.buf.Write(p)
 }
 
 // TestReportAuditWrite pins the failed-write reporting channel: a

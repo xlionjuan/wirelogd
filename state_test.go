@@ -88,11 +88,11 @@ func TestProcessSnapshotBaseline(t *testing.T) {
 		t.Parallel()
 		tr := newHandshakeTracker(testThreshold)
 
-		events, diags := tr.processSnapshot(testSnapshot(testEpoch))
+		events, diags, _ := tr.processSnapshot(testSnapshot(testEpoch))
 		assertEmpty(t, events, diags)
 
 		ts := testEpoch.Add(10 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonFirstObservedHandshake, ts, ts)}, events)
 	})
@@ -102,7 +102,7 @@ func TestProcessSnapshotBaseline(t *testing.T) {
 		tr := newHandshakeTracker(testThreshold)
 
 		valid := testEpoch.Add(30 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(testEpoch.Add(time.Minute),
+		events, diags, _ := tr.processSnapshot(testSnapshot(testEpoch.Add(time.Minute),
 			testObservation(ifaceMain, keyA, valid),
 			testObservation(ifaceMain, keyB, time.Time{}),
 		))
@@ -112,7 +112,7 @@ func TestProcessSnapshotBaseline(t *testing.T) {
 		// without a handshake reports its first handshake later.
 		firstB := testEpoch.Add(40 * time.Second)
 		secondAt := testEpoch.Add(70 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(secondAt,
+		events, diags, _ = tr.processSnapshot(testSnapshot(secondAt,
 			testObservation(ifaceMain, keyA, valid),
 			testObservation(ifaceMain, keyB, firstB),
 		))
@@ -125,7 +125,7 @@ func TestProcessSnapshotBaseline(t *testing.T) {
 		tr := newHandshakeTracker(testThreshold)
 
 		future := testEpoch.Add(10 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(testEpoch, testObservation(ifaceMain, keyA, future)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(testEpoch, testObservation(ifaceMain, keyA, future)))
 		assertEventsEqual(t, nil, events)
 		assertDiagnosticsEqual(t, []handshakeDiagnostic{
 			expectedDiagnostic(ifaceMain, keyA, diagnosticFutureTimestamp, future, time.Time{}, testEpoch),
@@ -133,7 +133,7 @@ func TestProcessSnapshotBaseline(t *testing.T) {
 
 		// The anomalous value still became the baseline: once the clock has
 		// caught up, an equal timestamp reports nothing.
-		events, diags = tr.processSnapshot(testSnapshot(testEpoch.Add(20*time.Second), testObservation(ifaceMain, keyA, future)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(testEpoch.Add(20*time.Second), testObservation(ifaceMain, keyA, future)))
 		assertEmpty(t, events, diags)
 	})
 }
@@ -145,12 +145,12 @@ func TestProcessSnapshotFirstObservation(t *testing.T) {
 		t.Parallel()
 		tr := newHandshakeTracker(testThreshold)
 
-		events, diags := tr.processSnapshot(testSnapshot(testEpoch, testObservation(ifaceMain, keyA, time.Time{})))
+		events, diags, _ := tr.processSnapshot(testSnapshot(testEpoch, testObservation(ifaceMain, keyA, time.Time{})))
 		assertEmpty(t, events, diags)
 
 		ts := testEpoch.Add(2 * time.Minute)
 		observedAt := ts.Add(5 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, ts)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, ts)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonFirstObservedHandshake, ts, observedAt)}, events)
 	})
@@ -159,11 +159,11 @@ func TestProcessSnapshotFirstObservation(t *testing.T) {
 		t.Parallel()
 		tr := newHandshakeTracker(testThreshold)
 
-		events, diags := tr.processSnapshot(testSnapshot(testEpoch))
+		events, diags, _ := tr.processSnapshot(testSnapshot(testEpoch))
 		assertEmpty(t, events, diags)
 
 		ts := testEpoch.Add(time.Minute)
-		events, diags = tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonFirstObservedHandshake, ts, ts)}, events)
 	})
@@ -176,7 +176,7 @@ func TestProcessSnapshotFirstObservation(t *testing.T) {
 		ts := testEpoch.Add(10 * time.Second)
 		obs := testObservation(ifaceMain, keyA, ts)
 		obs.AllowedIPs = []string{"192.0.2.0/24", "2001:db8:10::/64"}
-		events, diags := tr.processSnapshot(testSnapshot(ts, obs))
+		events, diags, _ := tr.processSnapshot(testSnapshot(ts, obs))
 		assertDiagnosticsEqual(t, nil, diags)
 
 		want := expectedEvent(ifaceMain, keyA, reasonFirstObservedHandshake, ts, ts)
@@ -189,18 +189,18 @@ func TestProcessSnapshotFirstObservation(t *testing.T) {
 		tr := newHandshakeTracker(testThreshold)
 
 		valid := testEpoch.Add(time.Minute)
-		events, diags := tr.processSnapshot(testSnapshot(valid, testObservation(ifaceMain, keyA, valid)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(valid, testObservation(ifaceMain, keyA, valid)))
 		assertEmpty(t, events, diags)
 
-		events, diags = tr.processSnapshot(testSnapshot(valid.Add(5*time.Second), testObservation(ifaceMain, keyA, valid)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(valid.Add(5*time.Second), testObservation(ifaceMain, keyA, valid)))
 		assertEmpty(t, events, diags)
 
 		qualifying := valid.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 
-		events, diags = tr.processSnapshot(testSnapshot(qualifying.Add(5*time.Second), testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying.Add(5*time.Second), testObservation(ifaceMain, keyA, qualifying)))
 		assertEmpty(t, events, diags)
 	})
 
@@ -209,7 +209,7 @@ func TestProcessSnapshotFirstObservation(t *testing.T) {
 		tr := newHandshakeTracker(testThreshold)
 
 		t0 := testEpoch
-		events, diags := tr.processSnapshot(testSnapshot(t0,
+		events, diags, _ := tr.processSnapshot(testSnapshot(t0,
 			testObservation(ifaceMain, keyShared, t0),
 			testObservation(ifaceOther, keyShared, t0),
 		))
@@ -218,7 +218,7 @@ func TestProcessSnapshotFirstObservation(t *testing.T) {
 		// Only the wg0 copy rekeys beyond the threshold; the wg1 copy
 		// keeps its own baseline.
 		gapA := t0.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(gapA,
+		events, diags, _ = tr.processSnapshot(testSnapshot(gapA,
 			testObservation(ifaceMain, keyShared, gapA),
 			testObservation(ifaceOther, keyShared, t0),
 		))
@@ -228,7 +228,7 @@ func TestProcessSnapshotFirstObservation(t *testing.T) {
 		// The wg1 copy reports its own qualifying gap while the wg0 copy's
 		// routine rekey stays suppressed.
 		gapB := t0.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(gapB.Add(120*time.Second),
+		events, diags, _ = tr.processSnapshot(testSnapshot(gapB.Add(120*time.Second),
 			testObservation(ifaceMain, keyShared, gapA.Add(120*time.Second)),
 			testObservation(ifaceOther, keyShared, gapB),
 		))
@@ -245,7 +245,7 @@ func TestProcessSnapshotSuppression(t *testing.T) {
 		tr := newHandshakeTracker(testThreshold)
 
 		t0 := testEpoch
-		events, diags := tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
 		assertEmpty(t, events, diags)
 
 		// Routine rekeys every 120 seconds.
@@ -253,7 +253,7 @@ func TestProcessSnapshotSuppression(t *testing.T) {
 			t0.Add(120 * time.Second),
 			t0.Add(240 * time.Second),
 		} {
-			events, diags = tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
+			events, diags, _ = tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
 			assertEmpty(t, events, diags)
 		}
 
@@ -261,13 +261,13 @@ func TestProcessSnapshotSuppression(t *testing.T) {
 		// Had the baseline not advanced, the 301-second gap from the
 		// original baseline would have produced a spurious event.
 		closeTs := t0.Add(301 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(closeTs, testObservation(ifaceMain, keyA, closeTs)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(closeTs, testObservation(ifaceMain, keyA, closeTs)))
 		assertEmpty(t, events, diags)
 
 		// A gap beyond the threshold, measured from the advanced baseline,
 		// qualifies.
 		qualifying := closeTs.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
@@ -283,12 +283,12 @@ func TestProcessSnapshotSuppression(t *testing.T) {
 			t0.Add(300 * time.Second),
 			t0.Add(600 * time.Second),
 		} {
-			events, diags := tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
+			events, diags, _ := tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
 			assertEmpty(t, events, diags)
 		}
 
 		qualifying := t0.Add(901 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
@@ -301,11 +301,11 @@ func TestProcessSnapshotSuppression(t *testing.T) {
 		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
 
 		suppressed := t0.Add(300 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(suppressed, testObservation(ifaceMain, keyA, suppressed)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(suppressed, testObservation(ifaceMain, keyA, suppressed)))
 		assertEmpty(t, events, diags)
 
 		qualifying := suppressed.Add(300*time.Second + time.Nanosecond)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
@@ -318,7 +318,7 @@ func TestProcessSnapshotSuppression(t *testing.T) {
 		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
 
 		qualifying := t0.Add(7 * time.Minute)
-		events, diags := tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
@@ -331,11 +331,11 @@ func TestProcessSnapshotSuppression(t *testing.T) {
 		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
 
 		equal := t0.Add(10 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(equal, testObservation(ifaceMain, keyA, equal)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(equal, testObservation(ifaceMain, keyA, equal)))
 		assertEmpty(t, events, diags)
 
 		qualifying := t0.Add(25 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
@@ -353,7 +353,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 
 		backwards := t0.Add(-50 * time.Second)
 		observedAt := t0.Add(5 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, backwards)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, backwards)))
 		assertEventsEqual(t, nil, events)
 		assertDiagnosticsEqual(t, []handshakeDiagnostic{
 			expectedDiagnostic(ifaceMain, keyA, diagnosticBackwardsTimestamp, backwards, t0, observedAt),
@@ -362,7 +362,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		// 301 seconds after the rebased value: qualifies. Had the baseline
 		// stayed at t0, the 251-second gap would have been suppressed.
 		qualifying := backwards.Add(301 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
@@ -376,13 +376,13 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 
 		// A 600-second gap qualifies once.
 		far := t0.Add(600 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(far, testObservation(ifaceMain, keyA, far)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(far, testObservation(ifaceMain, keyA, far)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, far, far)}, events)
 
 		// A backwards timestamp rebases the comparison baseline...
 		observedAt := far.Add(5 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
 		assertEventsEqual(t, nil, events)
 		assertDiagnosticsEqual(t, []handshakeDiagnostic{
 			expectedDiagnostic(ifaceMain, keyA, diagnosticBackwardsTimestamp, t0, far, observedAt),
@@ -390,7 +390,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 
 		// ...but the same already-emitted handshake must not be
 		// recorded a second time.
-		events, diags = tr.processSnapshot(testSnapshot(observedAt.Add(5*time.Second), testObservation(ifaceMain, keyA, far)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(observedAt.Add(5*time.Second), testObservation(ifaceMain, keyA, far)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, nil, events)
 	})
@@ -404,24 +404,24 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 
 		// Two distinct qualifying gaps are each recorded once.
 		first := t0.Add(600 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(first, testObservation(ifaceMain, keyA, first)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(first, testObservation(ifaceMain, keyA, first)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, first, first)}, events)
 		second := first.Add(600 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(second, testObservation(ifaceMain, keyA, second)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(second, testObservation(ifaceMain, keyA, second)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, second, second)}, events)
 
 		// A backwards observation rebases the comparison baseline...
 		observedAt := second.Add(5 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
 		assertEventsEqual(t, nil, events)
 		assertDiagnosticsEqual(t, []handshakeDiagnostic{
 			expectedDiagnostic(ifaceMain, keyA, diagnosticBackwardsTimestamp, t0, second, observedAt),
 		}, diags)
 
 		// ...but the earlier emitted handshake is not re-recorded.
-		events, diags = tr.processSnapshot(testSnapshot(observedAt.Add(5*time.Second), testObservation(ifaceMain, keyA, first)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(observedAt.Add(5*time.Second), testObservation(ifaceMain, keyA, first)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, nil, events)
 	})
@@ -437,7 +437,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		tr.processSnapshot(testSnapshot(far, testObservation(ifaceMain, keyA, far)))
 
 		observedAt := far.Add(5 * time.Second)
-		_, diags := tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
+		_, diags, _ := tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
 		if len(diags) != 1 {
 			t.Fatalf("expected one backwards diagnostic, got %d", len(diags))
 		}
@@ -446,7 +446,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		// observation happens after the fresh handshake was stamped.
 		fresh := t0.Add(900 * time.Second)
 		at := fresh.Add(5 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(at, testObservation(ifaceMain, keyA, fresh)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(at, testObservation(ifaceMain, keyA, fresh)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, fresh, at)}, events)
 	})
@@ -460,7 +460,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, old)))
 
 		future := t0.Add(10 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, future)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, future)))
 		assertEventsEqual(t, nil, events)
 		assertDiagnosticsEqual(t, []handshakeDiagnostic{
 			expectedDiagnostic(ifaceMain, keyA, diagnosticFutureTimestamp, future, old, t0),
@@ -470,7 +470,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		// baseline stayed at the original value, the 1110-second gap would
 		// have produced a spurious event.
 		short := future.Add(100 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(short, testObservation(ifaceMain, keyA, short)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(short, testObservation(ifaceMain, keyA, short)))
 		assertEmpty(t, events, diags)
 	})
 
@@ -483,7 +483,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, old)))
 
 		slightly := t0.Add(500 * time.Millisecond)
-		events, diags := tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, slightly)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, slightly)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, slightly, t0)}, events)
 	})
@@ -496,7 +496,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
 
 		observedAt := t0.Add(5 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, time.Time{})))
+		events, diags, _ := tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, time.Time{})))
 		assertEventsEqual(t, nil, events)
 		assertDiagnosticsEqual(t, []handshakeDiagnostic{
 			expectedDiagnostic(ifaceMain, keyA, diagnosticHandshakeReset, time.Time{}, t0, observedAt),
@@ -512,7 +512,7 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		tr.processSnapshot(testSnapshot(t0.Add(5*time.Second), testObservation(ifaceMain, keyA, time.Time{})))
 
 		ts := t0.Add(60 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonFirstObservedHandshake, ts, ts)}, events)
 	})
@@ -521,10 +521,10 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		t.Parallel()
 		tr := newHandshakeTracker(testThreshold)
 
-		events, diags := tr.processSnapshot(testSnapshot(testEpoch, testObservation(ifaceMain, keyA, time.Time{})))
+		events, diags, _ := tr.processSnapshot(testSnapshot(testEpoch, testObservation(ifaceMain, keyA, time.Time{})))
 		assertEmpty(t, events, diags)
 
-		events, diags = tr.processSnapshot(testSnapshot(testEpoch.Add(5*time.Second), testObservation(ifaceMain, keyA, time.Time{})))
+		events, diags, _ = tr.processSnapshot(testSnapshot(testEpoch.Add(5*time.Second), testObservation(ifaceMain, keyA, time.Time{})))
 		assertEmpty(t, events, diags)
 	})
 
@@ -532,11 +532,11 @@ func TestProcessSnapshotAnomalies(t *testing.T) {
 		t.Parallel()
 		tr := newHandshakeTracker(testThreshold)
 
-		events, diags := tr.processSnapshot(testSnapshot(testEpoch))
+		events, diags, _ := tr.processSnapshot(testSnapshot(testEpoch))
 		assertEmpty(t, events, diags)
 
 		future := testEpoch.Add(10 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(testEpoch, testObservation(ifaceMain, keyA, future)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(testEpoch, testObservation(ifaceMain, keyA, future)))
 		assertEventsEqual(t, nil, events)
 		assertDiagnosticsEqual(t, []handshakeDiagnostic{
 			expectedDiagnostic(ifaceMain, keyA, diagnosticFutureTimestamp, future, time.Time{}, testEpoch),
@@ -556,16 +556,16 @@ func TestProcessSnapshotAbsence(t *testing.T) {
 
 		// One snapshot without the peer erases nothing and reports
 		// nothing.
-		events, diags := tr.processSnapshot(testSnapshot(t0.Add(5 * time.Second)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(t0.Add(5 * time.Second)))
 		assertEmpty(t, events, diags)
 
 		// The retained state still holds the old baseline: returning with
 		// an equal timestamp is not a first observation.
-		events, diags = tr.processSnapshot(testSnapshot(t0.Add(10*time.Second), testObservation(ifaceMain, keyA, t0)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(t0.Add(10*time.Second), testObservation(ifaceMain, keyA, t0)))
 		assertEmpty(t, events, diags)
 
 		qualifying := t0.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
@@ -575,7 +575,7 @@ func TestProcessSnapshotAbsence(t *testing.T) {
 		tr := newHandshakeTracker(testThreshold)
 
 		t0 := testEpoch
-		events, diags := tr.processSnapshot(testSnapshot(t0,
+		events, diags, _ := tr.processSnapshot(testSnapshot(t0,
 			testObservation(ifaceMain, keyA, t0),
 			testObservation(ifaceMain, keyB, t0),
 		))
@@ -585,14 +585,14 @@ func TestProcessSnapshotAbsence(t *testing.T) {
 		// peer's state; the other peer is unaffected.
 		for i := 1; i <= 3; i++ {
 			at := t0.Add(time.Duration(i) * 5 * time.Second)
-			events, diags = tr.processSnapshot(testSnapshot(at, testObservation(ifaceMain, keyB, t0)))
+			events, diags, _ = tr.processSnapshot(testSnapshot(at, testObservation(ifaceMain, keyB, t0)))
 			assertEmpty(t, events, diags)
 		}
 
 		// The pruned peer reappearing with a valid timestamp is a first
 		// observation again, while the surviving peer reports its own gap.
 		qualifying := t0.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying,
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying,
 			testObservation(ifaceMain, keyA, qualifying),
 			testObservation(ifaceMain, keyB, qualifying),
 		))
@@ -615,13 +615,13 @@ func TestProcessSnapshotAbsence(t *testing.T) {
 		tr.processSnapshot(testSnapshot(t0.Add(5 * time.Second)))
 		tr.processSnapshot(testSnapshot(t0.Add(10*time.Second), testObservation(ifaceMain, keyA, t0)))
 		tr.processSnapshot(testSnapshot(t0.Add(15 * time.Second)))
-		events, diags := tr.processSnapshot(testSnapshot(t0.Add(20 * time.Second)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(t0.Add(20 * time.Second)))
 		assertEmpty(t, events, diags)
 
 		// The peer survived: its next qualifying gap is measured from the
 		// retained baseline instead of being a first observation.
 		qualifying := t0.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
@@ -639,7 +639,7 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 
 		// One real absence, then a run of failed queries that must not
 		// advance the absence streak toward pruning.
-		events, diags := tr.processSnapshot(testSnapshot(t0.Add(5 * time.Second)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(t0.Add(5 * time.Second)))
 		assertEmpty(t, events, diags)
 		for range 5 {
 			tr.noteQueryFailure()
@@ -649,7 +649,7 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 		// event, not a first observation. It carries the observation-gap
 		// context because it follows the failed queries.
 		qualifying := t0.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		want := expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)
 		want.AfterObservationGap = true
@@ -668,13 +668,13 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 		// not reset the streak.
 		tr.processSnapshot(testSnapshot(t0.Add(5 * time.Second)))
 		tr.noteQueryFailure()
-		events, diags := tr.processSnapshot(testSnapshot(t0.Add(10 * time.Second)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(t0.Add(10 * time.Second)))
 		assertEmpty(t, events, diags)
 
 		// The peer was pruned after the second absence, so its return is a
 		// first observation rather than an after-handshake-gap event.
 		qualifying := t0.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonFirstObservedHandshake, qualifying, qualifying)}, events)
 	})
@@ -692,7 +692,7 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 		// qualifying handshake with the observation-gap context.
 		resumed := t0.Add(time.Hour)
 		qualifying := t0.Add(400 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(resumed, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(resumed, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		want := expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, resumed)
 		want.AfterObservationGap = true
@@ -708,7 +708,7 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 
 		resumed := testEpoch.Add(time.Hour)
 		ts := testEpoch.Add(time.Minute)
-		events, diags := tr.processSnapshot(testSnapshot(resumed, testObservation(ifaceMain, keyA, ts)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(resumed, testObservation(ifaceMain, keyA, ts)))
 		assertDiagnosticsEqual(t, nil, diags)
 		want := expectedEvent(ifaceMain, keyA, reasonFirstObservedHandshake, ts, resumed)
 		want.AfterObservationGap = true
@@ -726,7 +726,7 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 
 		resumed := t0.Add(time.Hour)
 		qualifying := t0.Add(400 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(resumed, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(resumed, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		want := expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, resumed)
 		want.AfterObservationGap = true
@@ -735,11 +735,11 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 		// A routine rekey right after recovery stays suppressed, and the
 		// next qualifying event no longer carries the context.
 		suppressed := qualifying.Add(120 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(suppressed, testObservation(ifaceMain, keyA, suppressed)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(suppressed, testObservation(ifaceMain, keyA, suppressed)))
 		assertEmpty(t, events, diags)
 
 		next := qualifying.Add(520 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(next, testObservation(ifaceMain, keyA, next)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(next, testObservation(ifaceMain, keyA, next)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, next, next)}, events)
 	})
@@ -753,41 +753,43 @@ func TestProcessSnapshotQueryFailures(t *testing.T) {
 		// The baseline snapshot emits no events even when it follows
 		// failed queries.
 		ts := testEpoch.Add(time.Minute)
-		events, diags := tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(ts, testObservation(ifaceMain, keyA, ts)))
 		assertEmpty(t, events, diags)
 
 		// The context was consumed by the baseline: later qualifying
 		// events do not carry it.
 		qualifying := ts.Add(400 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(qualifying, testObservation(ifaceMain, keyA, qualifying)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, qualifying)}, events)
 	})
 }
 
-func TestObservationGapPending(t *testing.T) {
+// TestProcessSnapshotResumed pins the resumption contract of
+// processSnapshot's third return value: a snapshot reports resumption
+// when, and only when, it is the first successful snapshot after one
+// or more failed queries.
+func TestProcessSnapshotResumed(t *testing.T) {
 	t.Parallel()
 	tr := newHandshakeTracker(testThreshold)
 
-	if tr.observationGapPending() {
-		t.Fatal("a fresh tracker has no pending observation gap")
+	_, _, resumed := tr.processSnapshot(testSnapshot(testEpoch))
+	if resumed {
+		t.Fatal("a snapshot without preceding failures does not report resumption")
 	}
 
+	// Consecutive failures keep the resumption pending until a
+	// successful snapshot reports it.
 	tr.noteQueryFailure()
-	if !tr.observationGapPending() {
-		t.Fatal("a failed query leaves the observation gap pending")
-	}
-
-	// Consecutive failures keep the gap pending until a successful
-	// snapshot consumes it.
 	tr.noteQueryFailure()
-	if !tr.observationGapPending() {
-		t.Fatal("consecutive failed queries keep the observation gap pending")
+	_, _, resumed = tr.processSnapshot(testSnapshot(testEpoch))
+	if !resumed {
+		t.Fatal("the first successful snapshot after failed queries reports resumption")
 	}
 
-	tr.processSnapshot(testSnapshot(testEpoch))
-	if tr.observationGapPending() {
-		t.Fatal("a successful snapshot clears the pending observation gap")
+	_, _, resumed = tr.processSnapshot(testSnapshot(testEpoch.Add(time.Second)))
+	if resumed {
+		t.Fatal("resumption is reported once, by the recovery snapshot only")
 	}
 }
 
@@ -814,19 +816,19 @@ func TestEmittedDedupRetention(t *testing.T) {
 		// handshake: it is indistinguishable from a new one and is
 		// recorded again.
 		observedAt := third.Add(5 * time.Second)
-		_, diags := tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
+		_, diags, _ := tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
 		if len(diags) != 1 {
 			t.Fatalf("expected one backwards diagnostic, got %d", len(diags))
 		}
 
 		at := first.Add(5 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(at, testObservation(ifaceMain, keyA, first)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(at, testObservation(ifaceMain, keyA, first)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, first, at)}, events)
 
 		// The still-retained third handshake stays deduplicated.
 		at3 := third.Add(5 * time.Second)
-		events, diags = tr.processSnapshot(testSnapshot(at3, testObservation(ifaceMain, keyA, third)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(at3, testObservation(ifaceMain, keyA, third)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, nil, events)
 	})
@@ -839,12 +841,12 @@ func TestEmittedDedupRetention(t *testing.T) {
 		tr.processSnapshot(testSnapshot(t0, testObservation(ifaceMain, keyA, t0)))
 
 		far := t0.Add(600 * time.Second)
-		events, diags := tr.processSnapshot(testSnapshot(far, testObservation(ifaceMain, keyA, far)))
+		events, diags, _ := tr.processSnapshot(testSnapshot(far, testObservation(ifaceMain, keyA, far)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, []handshakeEvent{expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, far, far)}, events)
 
 		observedAt := far.Add(5 * time.Second)
-		_, diags = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
+		_, diags, _ = tr.processSnapshot(testSnapshot(observedAt, testObservation(ifaceMain, keyA, t0)))
 		if len(diags) != 1 {
 			t.Fatalf("expected one backwards diagnostic, got %d", len(diags))
 		}
@@ -857,7 +859,7 @@ func TestEmittedDedupRetention(t *testing.T) {
 			t.Fatalf("test setup: replay %v must be the same instant as far %v", replay, far)
 		}
 
-		events, diags = tr.processSnapshot(testSnapshot(observedAt.Add(5*time.Second), testObservation(ifaceMain, keyA, replay)))
+		events, diags, _ = tr.processSnapshot(testSnapshot(observedAt.Add(5*time.Second), testObservation(ifaceMain, keyA, replay)))
 		assertDiagnosticsEqual(t, nil, diags)
 		assertEventsEqual(t, nil, events)
 	})

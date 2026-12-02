@@ -176,21 +176,19 @@ func newHandshakeTracker(threshold time.Duration) *handshakeTracker {
 }
 
 // noteQueryFailure records that a snapshot attempt failed. Failed queries
-// never count as absences and never reset absence streaks; events from the
-// next successful snapshot carry the observation-gap context.
+// never count as absences and never reset absence streaks; the next
+// successful snapshot reports the resumption (see processSnapshot) and its
+// events carry the observation-gap context.
 func (t *handshakeTracker) noteQueryFailure() {
 	t.gapPending = true
 }
 
-// observationGapPending reports whether a query failed since the last
-// successful snapshot, so the next successful snapshot resumes
-// monitoring after an observation gap.
-func (t *handshakeTracker) observationGapPending() bool {
-	return t.gapPending
-}
-
 // processSnapshot applies one successful snapshot to the state model and
-// returns the events and diagnostics it produced, in snapshot order.
+// returns the events and diagnostics it produced, in snapshot order, and
+// whether this snapshot resumed monitoring after one or more failed
+// queries. The resumption travels with the call's own results, so a
+// caller cannot miss it by reading the tracker's state in the wrong
+// order around the call.
 //
 // The first successful snapshot establishes the baseline, including when it
 // is empty, and emits no events. Later snapshots compare each peer's
@@ -212,7 +210,7 @@ func (t *handshakeTracker) observationGapPending() bool {
 // consecutive absences its state is pruned, and a later reappearance counts
 // as a first observation again. Failed queries are not snapshots and do not
 // feed this method at all.
-func (t *handshakeTracker) processSnapshot(s peerSnapshot) ([]handshakeEvent, []handshakeDiagnostic) {
+func (t *handshakeTracker) processSnapshot(s peerSnapshot) ([]handshakeEvent, []handshakeDiagnostic, bool) {
 	var (
 		events []handshakeEvent
 		diags  []handshakeDiagnostic
@@ -255,7 +253,7 @@ func (t *handshakeTracker) processSnapshot(s peerSnapshot) ([]handshakeEvent, []
 	}
 
 	t.primed = true
-	return events, diags
+	return events, diags, gap
 }
 
 // classify applies the decision rules to one observed peer, updates its

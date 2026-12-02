@@ -110,11 +110,20 @@ func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
 			}()
 			deadline := time.Now().Add(5 * time.Second)
 			blocked := false
+			var observed []string
 			for time.Now().Before(deadline) && !blocked {
+				observed = nil
 				paths, _ := filepath.Glob(filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid), "task", "*", "wchan"))
 				for _, path := range paths {
 					data, err := os.ReadFile(path)
-					if err == nil && isPipeWriteWait(strings.TrimSpace(string(data))) {
+					if err != nil {
+						continue
+					}
+					wchan := strings.TrimSpace(string(data))
+					if wchan != "" && wchan != "0" {
+						observed = append(observed, wchan)
+					}
+					if isPipeWriteWait(wchan) {
 						blocked = true
 						break
 					}
@@ -127,6 +136,34 @@ func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
 					default:
 					}
 					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if !blocked && len(observed) == 0 {
+				// A zero wchan can also mean a running task. Use the raw
+				// syscall as a fallback, or skip only if procfs denies it.
+				paths, globErr := filepath.Glob(filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid), "task", "*", "syscall"))
+				inaccessible := globErr == nil
+				for _, path := range paths {
+					data, err := os.ReadFile(path)
+					if err != nil {
+						if !os.IsPermission(err) && !os.IsNotExist(err) {
+							inaccessible = false
+						}
+						continue
+					}
+					inaccessible = false
+					fields := strings.Fields(string(data))
+					if len(fields) >= 2 {
+						number, numErr := strconv.ParseInt(fields[0], 0, 64)
+						fd, fdErr := strconv.ParseUint(fields[1], 0, 64)
+						if numErr == nil && fdErr == nil && number == syscall.SYS_WRITE && fd == 1 {
+							blocked = true
+							break
+						}
+					}
+				}
+				if !blocked && !inaccessible {
+					observed = append(observed, "procfs syscall state accessible; no stdout write observed")
 				}
 			}
 			if !blocked {
@@ -144,7 +181,10 @@ func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
 					if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
 						t.Fatalf("version exited before blocked write was observed: %v", err)
 					}
-					t.Skip("cannot observe a blocked pipe write via procfs wchan")
+					if len(observed) != 0 {
+						t.Fatalf("version did not reach pipe write; observed wchans: %q", observed)
+					}
+					t.Skip("cannot observe a blocked pipe write via procfs wchan or syscall")
 				case <-time.After(2 * time.Second):
 					t.Fatal("version did not terminate after cleanup kill")
 				}

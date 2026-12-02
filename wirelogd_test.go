@@ -727,14 +727,15 @@ func TestPollLoopDoesNotOverlapSlowQuery(t *testing.T) {
 	var releaseOnce, stopOnce sync.Once
 	loop := &pollLoop{
 		query: func() (peerSnapshot, error) {
-			active := inFlight.Add(1)
+			if inFlight.Add(1) > 1 {
+				overlapped.Store(true)
+			}
 			defer inFlight.Add(-1)
 			switch calls.Add(1) {
 			case 1:
 				close(entered)
 				<-release
 			case 2:
-				overlapped.Store(active > 1)
 				close(second)
 				stopOnce.Do(func() { close(stop) })
 			}

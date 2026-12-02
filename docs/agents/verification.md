@@ -44,16 +44,11 @@ in verification), and `clean` removes the built binary.
 
 ## Security notes
 
-- `govulncheck` distinguishes reachable (symbol-level) findings from
-  package- and module-level ones. A reachable finding fails `just
-  vulncheck` and the CI `vulncheck` job until it is addressed by a
-  dependency or toolchain update and a rerun scan confirms the result;
-  the classification and disposition are recorded in
-  `docs/dependencies.md`, which sets no merge or release policy.
-- A non-empty `NLDEBUG` value turns on `github.com/mdlayher/netlink` debug
-  logging (default level 1; `level=0` suppresses it), which dumps raw
-  Netlink traffic, payload included, to stderr. WireGuard device dumps
-  can carry interface private keys and peer preshared keys, so logs
-  captured with `NLDEBUG` are secret-bearing. Deployment verification
-  must confirm the service environment does not set `NLDEBUG`. See
-  `docs/dependencies.md`.
+- Reachable `govulncheck` findings fail `just vulncheck` and CI. Update the
+  dependency or toolchain, rerun the scan to confirm the result, and record
+  the classification and disposition in [the dependency baseline](../dependencies.md#govulncheck-classification),
+  which sets no merge or release policy.
+- **Never set `NLDEBUG` in production:** raw Netlink logs can expose WireGuard
+  interface private keys and peer preshared keys. Deployment verification
+  must confirm the service environment does not set `NLDEBUG`. See the
+  [key-exposure details](../dependencies.md#nldebug-leaks-keys-through-raw-netlink-replies).

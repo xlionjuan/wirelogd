@@ -107,11 +107,8 @@ levels, recorded here for the baseline (scanned 2026-12-01 with Go 1.27.4):
   reasons and arrive as routine Renovate pull requests, not emergency
   changes.
 
-A future scan should repeat this three-way classification and, for any
-reachable finding, record the classification and disposition in this
-file: the dependency or toolchain update that removed it, confirmed by
-rerunning the scan. The record lives here; this file does not set a
-merge or release policy.
+Future scans should repeat this three-way classification. This record does
+not set a merge or release policy.
 
 ## NLDEBUG leaks keys through raw Netlink replies
 

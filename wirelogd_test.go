@@ -790,6 +790,55 @@ func TestPollLoopDoesNotOverlapSlowQuery(t *testing.T) {
 	}
 }
 
+// assertRecoveryAudit checks the two failures, recovery and handshake in order.
+// The handshake belongs to the recovery snapshot only when afterGap is true.
+func assertRecoveryAudit(t *testing.T, audit string, resumedAt, handshakeAt, observedAt time.Time, afterGap bool) {
+	t.Helper()
+	lines := auditLines(t, audit)
+	wantKinds := []string{
+		eventObservationInterrupted,
+		eventObservationInterrupted,
+		eventObservationResumed,
+		eventPeerHandshakeObserved,
+	}
+	if len(lines) != len(wantKinds) {
+		t.Fatalf("audit records = %d, want %d: %q", len(lines), len(wantKinds), audit)
+	}
+	for i, want := range wantKinds {
+		record := decodeAuditLine(t, lines[i])
+		assertStringField(t, record, "event", want)
+	}
+	for _, i := range []int{0, 1} {
+		record := decodeAuditLine(t, lines[i])
+		assertStringField(t, record, "error", auditErrorQueryFailed)
+	}
+	resumedRecord := decodeAuditLine(t, lines[2])
+	assertUTCTimestamp(t, resumedRecord, "observed_at", resumedAt)
+
+	event := decodeAuditLine(t, lines[3])
+	keys := []string{
+		"schema_version", "event", "reason", "interface", "peer_public_key",
+		"handshake_at", "observed_at", "endpoint_observed",
+	}
+	if afterGap {
+		keys = append(keys, "after_observation_gap")
+	}
+	assertRecordKeys(t, event, keys...)
+	assertNumberField(t, event, "schema_version", "1")
+	assertStringField(t, event, "event", eventPeerHandshakeObserved)
+	assertStringField(t, event, "reason", string(reasonAfterHandshakeGap))
+	assertStringField(t, event, "interface", ifaceMain)
+	assertStringField(t, event, "peer_public_key", keyA)
+	assertStringField(t, event, "endpoint_observed", testEndpoint)
+	assertUTCTimestamp(t, event, "handshake_at", handshakeAt)
+	assertUTCTimestamp(t, event, "observed_at", observedAt)
+	if afterGap {
+		if got := event["after_observation_gap"]; got != true {
+			t.Errorf("after_observation_gap = %#v, want true", got)
+		}
+	}
+}
+
 func TestPollLoopRetriesFailuresAndResumes(t *testing.T) {
 	// Not parallel: a real-timer cadence test, and it mutates the
 	// process's default slog logger. reportQueryFailure logs through
@@ -860,48 +909,8 @@ func TestPollLoopRetriesFailuresAndResumes(t *testing.T) {
 		}
 	}
 
-	// The audit stream: two interruptions, one resumption, no events
-	// from the baseline or the replayed handshake, then one
-	// after-handshake-gap event — in that order.
-	lines := auditLines(t, auditBuf.String())
-	wantKinds := []string{
-		eventObservationInterrupted,
-		eventObservationInterrupted,
-		eventObservationResumed,
-		eventPeerHandshakeObserved,
-	}
-	if len(lines) != len(wantKinds) {
-		t.Fatalf("audit records = %d, want %d: %q", len(lines), len(wantKinds), auditBuf.String())
-	}
-	for i, want := range wantKinds {
-		record := decodeAuditLine(t, lines[i])
-		assertStringField(t, record, "event", want)
-	}
-
-	// The interrupted records classify the failure and never quote it.
-	for _, i := range []int{0, 1} {
-		record := decodeAuditLine(t, lines[i])
-		assertStringField(t, record, "error", auditErrorQueryFailed)
-	}
-
-	resumedRecord := decodeAuditLine(t, lines[2])
-	assertUTCTimestamp(t, resumedRecord, "observed_at", resumedAt)
-
-	// The event follows the normal rules: an after-handshake-gap event
-	// with the recovery already consumed, so it carries no observation
-	// gap of its own.
-	event := decodeAuditLine(t, lines[3])
-	assertRecordKeys(t, event,
-		"schema_version", "event", "reason", "interface", "peer_public_key",
-		"handshake_at", "observed_at", "endpoint_observed")
-	assertNumberField(t, event, "schema_version", "1")
-	assertStringField(t, event, "event", eventPeerHandshakeObserved)
-	assertStringField(t, event, "reason", string(reasonAfterHandshakeGap))
-	assertStringField(t, event, "interface", ifaceMain)
-	assertStringField(t, event, "peer_public_key", keyA)
-	assertStringField(t, event, "endpoint_observed", testEndpoint)
-	assertUTCTimestamp(t, event, "handshake_at", qualifying)
-	assertUTCTimestamp(t, event, "observed_at", resumedAt.Add(10*time.Second))
+	// The baseline and replay emit nothing; the later handshake carries no gap flag.
+	assertRecoveryAudit(t, auditBuf.String(), resumedAt, qualifying, resumedAt.Add(10*time.Second), false)
 }
 
 // TestPollLoopResumesWithExistingBaseline covers the recovery round a
@@ -966,51 +975,8 @@ func TestPollLoopResumesWithExistingBaseline(t *testing.T) {
 		t.Fatalf("poll attempts = %d, want 4", calls)
 	}
 
-	// The audit stream: two interruptions, then the recovery round
-	// reporting the resumption and the peer's qualifying handshake
-	// from one snapshot — in that order.
-	lines := auditLines(t, auditBuf.String())
-	wantKinds := []string{
-		eventObservationInterrupted,
-		eventObservationInterrupted,
-		eventObservationResumed,
-		eventPeerHandshakeObserved,
-	}
-	if len(lines) != len(wantKinds) {
-		t.Fatalf("audit records = %d, want %d: %q", len(lines), len(wantKinds), auditBuf.String())
-	}
-	for i, want := range wantKinds {
-		record := decodeAuditLine(t, lines[i])
-		assertStringField(t, record, "event", want)
-	}
-
-	// The interrupted records classify the failure and never quote it.
-	for _, i := range []int{0, 1} {
-		record := decodeAuditLine(t, lines[i])
-		assertStringField(t, record, "error", auditErrorQueryFailed)
-	}
-
-	resumedRecord := decodeAuditLine(t, lines[2])
-	assertUTCTimestamp(t, resumedRecord, "observed_at", resumedAt)
-
-	// The recovery round's handshake follows the normal rules against
-	// the retained baseline — an after-handshake-gap event — and the
-	// failed queries in between put the observation-gap flag on it.
-	event := decodeAuditLine(t, lines[3])
-	assertRecordKeys(t, event,
-		"schema_version", "event", "reason", "interface", "peer_public_key",
-		"handshake_at", "observed_at", "endpoint_observed", "after_observation_gap")
-	assertNumberField(t, event, "schema_version", "1")
-	assertStringField(t, event, "event", eventPeerHandshakeObserved)
-	assertStringField(t, event, "reason", string(reasonAfterHandshakeGap))
-	assertStringField(t, event, "interface", ifaceMain)
-	assertStringField(t, event, "peer_public_key", keyA)
-	assertStringField(t, event, "endpoint_observed", testEndpoint)
-	assertUTCTimestamp(t, event, "handshake_at", qualifying)
-	assertUTCTimestamp(t, event, "observed_at", resumedAt)
-	if got := event["after_observation_gap"]; got != true {
-		t.Errorf("after_observation_gap = %#v, want true", got)
-	}
+	// The recovery snapshot's handshake carries the observation-gap flag.
+	assertRecoveryAudit(t, auditBuf.String(), resumedAt, qualifying, resumedAt, true)
 }
 
 func TestPollLoopShutdownWhileWaiting(t *testing.T) {

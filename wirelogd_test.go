@@ -323,6 +323,34 @@ func TestRunDaemonStopsOnSignalAndClosesDestination(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("runDaemon did not start its first query")
 	}
+	// Observe the daemon blocked inside the refresh wait, not merely the
+	// query callback: a queued-before-wait signal is a different path.
+	deadline := time.Now().Add(2 * time.Second)
+	waiting := false
+	buf := make([]byte, 1<<20)
+	for time.Now().Before(deadline) {
+		n := runtime.Stack(buf, true)
+		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+			if (strings.Contains(stack, "[select]") || strings.Contains(stack, "[chan receive]")) &&
+				strings.Contains(stack, ".waitForRefresh(") && strings.Contains(stack, ".runDaemon(") {
+				waiting = true
+				break
+			}
+		}
+		if waiting {
+			break
+		}
+		runtime.Gosched()
+	}
+	if !waiting {
+		signals <- syscall.SIGTERM
+		select {
+		case <-exited:
+		case <-time.After(6 * time.Second):
+			t.Error("daemon did not terminate during cleanup")
+		}
+		t.Fatal("daemon did not enter refresh wait")
+	}
 	signals <- syscall.SIGTERM
 
 	var code int
@@ -688,6 +716,60 @@ func TestPollLoopRunsAtConfiguredCadence(t *testing.T) {
 	}
 }
 
+func TestPollLoopDoesNotOverlapSlowQuery(t *testing.T) {
+	const refresh = 50 * time.Millisecond
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	second := make(chan struct{})
+	release := make(chan struct{})
+	stop := make(chan struct{})
+	var releaseOnce, stopOnce sync.Once
+	loop := &pollLoop{
+		query: func() (peerSnapshot, error) {
+			switch calls.Add(1) {
+			case 1:
+				close(entered)
+				<-release
+			case 2:
+				close(second)
+				stopOnce.Do(func() { close(stop) })
+			}
+			return testSnapshot(testEpoch), nil
+		},
+		handshakes: newHandshakeTracker(testThreshold),
+		audit:      newEventWriter(io.Discard),
+		refresh:    refresh,
+	}
+	done := make(chan struct{})
+	go func() { loop.run(stop, nil); close(done) }()
+	defer func() {
+		releaseOnce.Do(func() { close(release) })
+		stopOnce.Do(func() { close(stop) })
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("poll loop did not stop during cleanup")
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first query did not start")
+	}
+	// Keep the first query in flight across several scheduling intervals.
+	select {
+	case <-second:
+		t.Fatal("second query started before the first returned")
+	case <-time.After(3 * refresh):
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-second:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second query did not start after the first returned")
+	}
+}
+
 func TestPollLoopRetriesFailuresAndResumes(t *testing.T) {
 	// Not parallel: a real-timer cadence test, and it mutates the
 	// process's default slog logger. reportQueryFailure logs through
@@ -995,13 +1077,15 @@ func TestPollLoopShutdownWhileQueryInFlight(t *testing.T) {
 	signals := make(chan os.Signal, 1)
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var once sync.Once
+	queryDone := make(chan struct{})
+	var once, releaseOnce, queryDoneOnce sync.Once
 
-	var calls int
+	var calls atomic.Int32
 	query := func() (peerSnapshot, error) {
-		calls++
+		calls.Add(1)
 		once.Do(func() { close(entered) })
 		<-release
+		queryDoneOnce.Do(func() { close(queryDone) })
 		return testSnapshot(resumedAt, testObservation(ifaceMain, keyA, qualifying)), nil
 	}
 
@@ -1016,8 +1100,35 @@ func TestPollLoopShutdownWhileQueryInFlight(t *testing.T) {
 		loop.run(nil, signals)
 		close(done)
 	}()
+	defer func() {
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case signals <- syscall.SIGTERM:
+		default:
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("loop did not stop during cleanup")
+		}
+		select {
+		case <-entered:
+			select {
+			case <-queryDone:
+			case <-time.After(2 * time.Second):
+				t.Error("query did not finish during cleanup")
+			}
+		default:
+		}
+	}()
 
-	<-entered
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatal("loop returned before the first query started")
+	case <-time.After(2 * time.Second):
+		t.Fatal("first query did not start")
+	}
 	// The signal arrives while the query is in flight.
 	signals <- syscall.SIGTERM
 
@@ -1029,7 +1140,7 @@ func TestPollLoopShutdownWhileQueryInFlight(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	close(release)
+	releaseOnce.Do(func() { close(release) })
 
 	select {
 	case <-done:
@@ -1037,8 +1148,8 @@ func TestPollLoopShutdownWhileQueryInFlight(t *testing.T) {
 		t.Fatal("the loop did not finish its in-flight poll within 10 seconds of releasing the query")
 	}
 
-	if calls != 1 {
-		t.Fatalf("polls = %d, want 1", calls)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("polls = %d, want 1", got)
 	}
 
 	// The in-flight poll's evidence was processed before exit.

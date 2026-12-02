@@ -84,6 +84,11 @@ func main() {
 	// the built-in defaults: defaults, then file, then flags.
 	cfg = applyFlagOverrides(cfg, configFromArgs, isFlagPassed)
 
+	// Version output must retain the default stop-signal disposition even
+	// when stdout blocks; only the daemon consumes notified stop signals.
+	if showVersion {
+		os.Exit(runStartup(cfg, true, os.Stdout, nil, nil, nil))
+	}
 	signals := notifyStopSignals()
 	os.Exit(runStartup(cfg, showVersion, os.Stdout, signals, queryPeerSnapshot, guardLogOpen(signals, openLogger, os.Exit)))
 }

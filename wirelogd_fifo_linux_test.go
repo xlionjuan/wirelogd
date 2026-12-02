@@ -14,6 +14,94 @@ import (
 	"time"
 )
 
+func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "wirelogd")
+	if output, err := exec.Command("go", "build", "-mod=readonly", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v: %s", err, output)
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = reader.Close(); _ = writer.Close() }()
+			fd := int(writer.Fd())
+			if err := syscall.SetNonblock(fd, true); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				_, err := syscall.Write(fd, make([]byte, 4096))
+				if err == syscall.EAGAIN {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := syscall.SetNonblock(int(writer.Fd()), false); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(binary, "-version")
+			cmd.Stdout = writer
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			completed := false
+			defer func() {
+				if !completed {
+					_ = cmd.Process.Kill()
+					select {
+					case err := <-done:
+						if err == nil {
+							t.Error("version command unexpectedly exited successfully during cleanup")
+						}
+					case <-time.After(2 * time.Second):
+						t.Error("version command did not terminate during cleanup")
+					}
+				}
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			blocked := false
+			for time.Now().Before(deadline) && !blocked {
+				paths, _ := filepath.Glob(filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid), "task", "*", "wchan"))
+				for _, path := range paths {
+					data, err := os.ReadFile(path)
+					if err == nil && strings.TrimSpace(string(data)) == "anon_pipe_write" {
+						blocked = true
+						break
+					}
+				}
+				if !blocked {
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if !blocked {
+				t.Fatal("did not observe version blocked writing to the full pipe")
+			}
+			if err := cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				completed = true
+				exitErr, ok := err.(*exec.ExitError)
+				if !ok {
+					t.Fatalf("exit = %v, want termination by %v", err, sig)
+				}
+				status, ok := exitErr.Sys().(syscall.WaitStatus)
+				if !ok || !status.Signaled() || status.Signal() != sig {
+					t.Fatalf("exit = %v, want termination by %v", err, sig)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("version command did not stop while stdout was blocked")
+			}
+		})
+	}
+}
+
 func TestCLIStopsDuringFIFOOpen(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "wirelogd")
 	build := exec.Command("go", "build", "-mod=readonly", "-o", binary, ".")

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,50 @@ import (
 	"testing"
 	"time"
 )
+
+func TestVersionWithClosedStdoutPipe(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "wirelogd")
+	if output, err := exec.Command("go", "build", "-mod=readonly", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v: %s", err, output)
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "-version")
+	cmd.Stdout = writer
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("version with broken stdout: %v; stderr: %s", err, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func isPipeWriteWait(wchan string) bool {
+	return wchan == "pipe_write" || wchan == "anon_pipe_write"
+}
+
+func TestPipeWriteWaitNames(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"pipe_write", true}, {"anon_pipe_write", true}, {"0", false}, {"futex_do_wait", false},
+	} {
+		if got := isPipeWriteWait(tc.name); got != tc.want {
+			t.Errorf("isPipeWriteWait(%q) = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
 
 func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "wirelogd")
@@ -69,17 +114,40 @@ func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
 				paths, _ := filepath.Glob(filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid), "task", "*", "wchan"))
 				for _, path := range paths {
 					data, err := os.ReadFile(path)
-					if err == nil && strings.TrimSpace(string(data)) == "anon_pipe_write" {
+					if err == nil && isPipeWriteWait(strings.TrimSpace(string(data))) {
 						blocked = true
 						break
 					}
 				}
 				if !blocked {
+					select {
+					case err := <-done:
+						completed = true
+						t.Fatalf("version exited before blocked write was observed: %v", err)
+					default:
+					}
 					time.Sleep(10 * time.Millisecond)
 				}
 			}
 			if !blocked {
-				t.Fatal("did not observe version blocked writing to the full pipe")
+				// Reap before skipping: an already-exited child must fail, not
+				// be mistaken for an unobservable blocked write.
+				killErr := cmd.Process.Kill()
+				select {
+				case err := <-done:
+					completed = true
+					exitErr, ok := err.(*exec.ExitError)
+					if !ok || killErr != nil {
+						t.Fatalf("version exited before blocked write was observed: %v (kill: %v)", err, killErr)
+					}
+					status, ok := exitErr.Sys().(syscall.WaitStatus)
+					if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+						t.Fatalf("version exited before blocked write was observed: %v", err)
+					}
+					t.Skip("cannot observe a blocked pipe write via procfs wchan")
+				case <-time.After(2 * time.Second):
+					t.Fatal("version did not terminate after cleanup kill")
+				}
 			}
 			if err := cmd.Process.Signal(sig); err != nil {
 				t.Fatal(err)

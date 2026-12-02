@@ -718,7 +718,8 @@ func TestPollLoopRunsAtConfiguredCadence(t *testing.T) {
 
 func TestPollLoopDoesNotOverlapSlowQuery(t *testing.T) {
 	const refresh = 50 * time.Millisecond
-	var calls atomic.Int32
+	var calls, inFlight atomic.Int32
+	var overlapped atomic.Bool
 	entered := make(chan struct{})
 	second := make(chan struct{})
 	release := make(chan struct{})
@@ -726,11 +727,14 @@ func TestPollLoopDoesNotOverlapSlowQuery(t *testing.T) {
 	var releaseOnce, stopOnce sync.Once
 	loop := &pollLoop{
 		query: func() (peerSnapshot, error) {
+			active := inFlight.Add(1)
+			defer inFlight.Add(-1)
 			switch calls.Add(1) {
 			case 1:
 				close(entered)
 				<-release
 			case 2:
+				overlapped.Store(active > 1)
 				close(second)
 				stopOnce.Do(func() { close(stop) })
 			}
@@ -767,6 +771,9 @@ func TestPollLoopDoesNotOverlapSlowQuery(t *testing.T) {
 	case <-second:
 	case <-time.After(2 * time.Second):
 		t.Fatal("second query did not start after the first returned")
+	}
+	if overlapped.Load() {
+		t.Error("second query started while the first was still running")
 	}
 }
 

@@ -87,6 +87,9 @@ func main() {
 	// Version output must retain the default stop-signal disposition even
 	// when stdout blocks; only the daemon consumes notified stop signals.
 	if showVersion {
+		// Preserve best-effort output on a broken pipe without intercepting
+		// SIGINT or SIGTERM while a live pipe is blocked.
+		signal.Ignore(syscall.SIGPIPE)
 		os.Exit(runStartup(cfg, true, os.Stdout, nil, nil, nil))
 	}
 	signals := notifyStopSignals()

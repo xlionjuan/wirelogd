@@ -35,8 +35,20 @@
 
 CI calls the `just` recipes directly, so local and CI checks are the same
 commands and cannot drift apart. `ci.yml` runs on pushes to `main` and on
-pull requests; `e2e.yml` runs only on `workflow_dispatch` and is the
-separate entry point for privileged integration tests.
+pull requests, except markdown-only changes, which it skips via
+`paths-ignore: "**.md"`; `e2e.yml` runs only on `workflow_dispatch` and is
+the separate entry point for privileged integration tests.
 
 `format` is the mutating counterpart of `fmt-check` (run it locally, never
 in verification), and `clean` removes the built binary.
+
+## Security notes
+
+- Reachable `govulncheck` findings fail `just vulncheck` and CI. Update the
+  dependency or toolchain, rerun the scan to confirm the result, and record
+  the classification and disposition in [the dependency baseline](../dependencies.md#govulncheck-classification),
+  which sets no merge or release policy.
+- **Never set `NLDEBUG` in production:** raw Netlink logs can expose WireGuard
+  interface private keys and peer preshared keys. Deployment verification
+  must confirm the service environment does not set `NLDEBUG`. See the
+  [key-exposure details](../dependencies.md#nldebug-leaks-keys-through-raw-netlink-replies).

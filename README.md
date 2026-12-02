@@ -18,7 +18,7 @@ The first snapshot after startup only establishes the baselines, so a handshake
 already present then is not reported as a first observation.
 
 Audit records are written to the daemon's standard output as JSON Lines, one
-JSON object per line. `docs/audit-events.md` documents the full record
+JSON object per line. [Audit events](docs/audit-events.md) documents the full record
 schema, worked examples taken from real output, and the migration guide
 from the old JSON format. The record below shows the full shape; its
 values are the unit tests' assertion values (`events_test.go`), chosen to
@@ -277,13 +277,10 @@ sudoers rule: the daemon queries the kernel over Netlink as the dedicated
 `wirelogd` account, and the unit grants it exactly `CAP_NET_ADMIN` through
 ambient capabilities.
 
-> **Never set `NLDEBUG` for a production service.** A non-empty `NLDEBUG`
-> enables the Netlink debugger, defaulting to level 1; the level can be
-> overridden. Level 1 or higher can write raw Netlink payloads containing
-> WireGuard key material to stderr; `NLDEBUG=level=0` suppresses message
-> dumps. The shipped unit removes the variable with
+> **Never set `NLDEBUG` for a production service:** it can leak WireGuard
+> key material to stderr. The shipped unit removes it with
 > `UnsetEnvironment=NLDEBUG`; a process outside that unit or a unit copy
-> without the directive has no such protection.
+> without the directive has no such protection. See [Security notes](#security-notes).
 
 ## Configuration
 
@@ -320,31 +317,18 @@ both are rejected before the daemon starts monitoring.
 
 ## Output and destinations
 
-- Audit records always go to the daemon's standard output, always as JSON
-  Lines. `-log-destination` and `-log-format` do not change them.
-- The general log (startup, shutdown, query failures) follows
-  `-log-destination` and `-log-format`. With the default
-  `-log-destination stdout` it shares the stream with the audit records;
-  consumers that need every stdout line parseable should send the general
-  log to syslog or a file path, and select records by their `event` key
-  (see `docs/audit-events.md`).
-- Under systemd the daemon's stdout JSON Lines arrive in the journal.
-  `journalctl -u wirelogd.service -f -o cat` prints each journal message's
-  text as a line, but journald's `LineMax=` can split a long stdout record
-  across messages (default 48 KiB). Such fragments may not parse as JSON;
-  skipping them can lose audit records. Configure the limit and collection
-  strategy for the largest expected records. `-u` selects every
-  message of the unit, so general log lines (under the default shared
-  stdout), stderr diagnostics and systemd's own service messages can
-  appear too. Filter out identified non-audit messages and select records
-  by their `event` and `schema_version` keys. Monitor and handle unparseable
-  messages as possible fragments or lost records; do not silently discard
-  them as ordinary log messages.
-- Retention, rotation, indexing, forwarding and access control are
-  deployment responsibilities: wirelogd only writes the records and leaves
-  storage to journald, rsyslog or a log shipper. The journal's own retention
-  and rate limits are configured in
-  [journald.conf(5)](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html).
+Audit records always go to stdout as JSON Lines; general logs follow
+`-log-destination` and `-log-format` and share stdout by default. See
+[destinations and modes](docs/audit-events.md#destinations-and-modes) for
+stream separation, filtering and deployment responsibilities.
+
+Under systemd, `journalctl -u wirelogd.service -f -o cat` prints unit
+messages, including non-audit messages. Select records by `event` and
+`schema_version`. Journald's `LineMax=` (default 48 KiB) can split a long
+record across messages, losing audit records if fragments are skipped.
+Monitor and handle unparseable messages as possible fragments or lost
+records; do not silently discard them. Configure the limit and collection
+strategy for the largest expected records; see [journald.conf(5)](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html).
 
 ## Security notes
 

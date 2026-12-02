@@ -773,8 +773,20 @@ func TestPollLoopDoesNotOverlapSlowQuery(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("second query did not start after the first returned")
 	}
+	stopOnce.Do(func() { close(stop) })
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("poll loop did not stop after the second query")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Errorf("query calls = %d, want 2", got)
+	}
+	if got := inFlight.Load(); got != 0 {
+		t.Errorf("queries still in flight = %d, want 0", got)
+	}
 	if overlapped.Load() {
-		t.Error("second query started while the first was still running")
+		t.Error("queries overlapped")
 	}
 }
 

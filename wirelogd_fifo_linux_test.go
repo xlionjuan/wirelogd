@@ -138,9 +138,9 @@ func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
 					time.Sleep(10 * time.Millisecond)
 				}
 			}
-			if !blocked && len(observed) == 0 {
-				// A zero wchan can also mean a running task. Use the raw
-				// syscall as a fallback, or skip only if procfs denies it.
+			if !blocked {
+				// An unknown or hidden wchan need not describe the writer;
+				// inspect syscalls even if other threads have visible wchans.
 				paths, globErr := filepath.Glob(filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid), "task", "*", "syscall"))
 				inaccessible := globErr == nil
 				for _, path := range paths {

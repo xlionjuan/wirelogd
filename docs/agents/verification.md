@@ -99,17 +99,53 @@ the recipes themselves) on the narrowest surface that changed:
 - Break the first unpack attempt on purpose (a helper package that
   owns `/usr/share/wirelogd/config.json` makes dpkg refuse the
   overwrite) and confirm the failed attempt leaves **no live
-  configuration** under `/etc/wirelogd` — only the staged copy under
-  `/var/lib/wirelogd`, discarded by the postrm `abort-upgrade` — while
+  configuration** under `/etc/wirelogd` — the private migration archive
+  under `/var/lib/.wirelogd-config-migration-v1` is retained by postrm
+  `abort-upgrade` — while
   the old version stays installed and its configuration untouched.
   Edit the old configuration between the attempts, then confirm the
   completed upgrade lands the newer edit, not the first attempt's
-  stale copy.
+  stale copy. Repeat with a pre-existing live file or dangling symlink;
+  the retry must succeed, keep that live path, and retain both the older
+  archive and the newly edited legacy configuration.
+- Start a source install after Debian unpack but before configure: it
+  must fail before replacing the unit or masking the pending archive,
+  and subsequent Debian configure must still be able to restore it.
+  A source configuration validation failure must leave an existing unit
+  and executable unchanged, including when the legacy file changes while
+  the executable is being prepared. Interrupt after source publication but before
+  unit replacement, then edit the legacy file or tighten its permissions:
+  retry must stop without overwriting either file. An unchanged retry must
+  finish successfully. Interrupt retirement after the candidate is removed;
+  retry must succeed and retain the live and legacy files.
 - During the old-layout migration, tighten the legacy file (mode
   `0640`) and its directory (`0750`) and confirm the landed
   `/etc/wirelogd/wirelogd.json` keeps the file's mode and ownership
   and the directory keeps its mode — the migration must preserve the
-  administrator's permissions, not relax them.
+  administrator's permissions, not relax them. Also test a directory
+  with mode `0750` and a file with mode `0644`: neither a completed
+  stage nor any intermediate or interrupted copy may bypass the old
+  directory's access restriction. Test directory ownership, mode and
+  ACLs both when dpkg removes the old directory and when it remains.
+  An existing directory with different access settings should cause
+  configure to stop with the archive intact.
+- Interrupt staging and publication before and after the archive rename,
+  directory restoration, creation of the publication candidate, and
+  live hard link. Include SIGKILL. Repeat configure after a successful
+  link and verify it recognizes the same inode and consumes the stage.
+  Verify a pre-existing live file, directory or unrelated dangling symlink
+  wins and configure succeeds with the archive intact. A live symlink
+  whose target is the removed legacy file must instead stop configure,
+  preserving both link and archive; retry after restoring its target.
+  A conflicting path
+  appearing during linking is preserved, and the subsequent retry
+  succeeds with the archive intact. Exercise unsafe parent
+  paths, unrecognized state, and an obsolete `pending-config.json`;
+  verify each is preserved with a diagnostic. Scratch directories
+  left by a hard interruption should remain accessible only to root.
+- Configure after a successful unpack has removed the legacy source and
+  a subsequent unpack has aborted. Verify the first archive still
+  supplies the migrated configuration.
 - Confirm the enable state across that old-layout upgrade: disable the
   unit before the upgrade and confirm it is still disabled afterwards
   (the preset policy must not flip it); repeat with the unit enabled.
@@ -118,12 +154,14 @@ the recipes themselves) on the narrowest surface that changed:
   then `dpkg --configure` — and confirm the configure keeps it
   disabled and only registers the state
   (`deb-systemd-helper was-enabled wirelogd.service` exits non-zero,
-  no wants symlink appears, and a later `deb-systemd-helper enable`
-  does not re-create it).
+  no wants symlink appears). With `systemctl` available, a later
+  `deb-systemd-helper enable` must not re-create it; without
+  `systemctl`, the helper may recreate it.
 - Purge an unpacked-but-unconfigured package (`dpkg --unpack` then
-  `dpkg --purge`) and confirm nothing is left under
-  `/var/lib/wirelogd`; the live configuration under `/etc/wirelogd`
-  survives the purge by design.
+  `dpkg --purge`) and confirm the pending archive, unrelated administrator
+  data in `/var/lib/wirelogd`, and live configuration all survive.
+  Repeat with a damaged pending archive: preserve its bytes while still
+  calling `deb-systemd-helper purge wirelogd.service`.
 - Confirm the account conflict cases: a pre-existing `wirelogd` group
   without the account, and a pre-existing `wirelogd` account without
   the group, must both install cleanly and leave a service that can

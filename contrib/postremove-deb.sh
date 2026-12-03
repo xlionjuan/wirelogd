@@ -1,25 +1,27 @@
 #!/bin/sh
 # Debian postrm for wirelogd, wired as the nfpm postremove script.
-# It only manages the transient migration staging area under
-# /var/lib/wirelogd: the live configuration under /etc/wirelogd is
-# the administrator's and is never touched by package scripts.
+# It manages the private migration stage under /var/lib and
+# clears deb-systemd-helper state on purge. The live configuration
+# under /etc/wirelogd is the administrator's and is never touched.
 set -e
+unset TAR_OPTIONS
+
+state=/var/lib/.wirelogd-config-migration-v1
+
+exists() {
+  [ -e "$1" ] || [ -L "$1" ]
+}
 
 case "$1" in
 abort-upgrade)
-    # The new preinst staged the legacy configuration for migration,
-    # but the unpack failed and the old version stays installed: the
-    # stage is not needed any more, and a retry re-captures the old
-    # file (which the failed unpack left in place) on its own.
-    rm -f /var/lib/wirelogd/pending-config.json
-    rmdir /var/lib/wirelogd 2>/dev/null || true
-    ;;
+  # An earlier unpack may already have removed the legacy file.
+  ;;
 purge)
-    # Purging drops the staging area outright, covering a package
-    # that was removed while unpacked-but-unconfigured (no postinst
-    # ever consumed the stage) as well as any aborted attempt. The
-    # live configuration under /etc/wirelogd survives the purge by
-    # design.
-    rm -rf /var/lib/wirelogd
-    ;;
+  # Purge does not read or modify migration state. In particular, damaged
+  # or unrecognized state must not prevent independent helper cleanup.
+  if exists "$state"; then
+    printf 'wirelogd: preserving migration state %s after purge; inspect it securely\n' "$state" >&2
+  fi
+  deb-systemd-helper purge wirelogd.service >/dev/null || true
+  ;;
 esac

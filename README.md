@@ -59,7 +59,7 @@ $ sudo just install /usr     # the prefix is positional
 ```
 
 The prefix must be a non-empty absolute path built from letters, digits
-and the characters `/ . _ + -`, and it must not be `/` itself or start
+and the characters `/ . _ + -`, and it must not resolve to `/` or start
 with `//`; the recipes reject anything else with an error before
 touching the system. The prefix is interpolated into shell code, a sed
 replacement and the unit's `ExecStart` line, so whitespace
@@ -103,9 +103,24 @@ upgrading preserves local configuration. An installation made with the
 old layout — whose unit read `/etc/wirelogd/config.json` as its live
 configuration — is migrated on the next `just install`: that file is
 adopted as the live configuration when no live file exists yet,
-keeping its own permissions and ownership (`cp -p`), and the mode of an
-existing `/etc/wirelogd` directory is left untouched. The sample
-itself is refreshed on re-install, so new defaults stay visible.
+keeping its own permissions and ownership. The install recipe prepares
+the copy privately and links it into place once complete. It keeps the
+legacy file and the existing configuration directory's metadata. The
+configuration directory and any legacy file being copied must be real,
+root-owned paths writable only by root. When no live file exists, a
+pending Debian migration must be completed or reconciled before source
+installation; the recipe does not replace the executable or unit if
+configuration preparation or the later recheck fails. It prepares the
+executable privately before that recheck and installs it afterwards.
+An interrupted source migration keeps a
+private publication witness. If the legacy file and that published copy
+differ in content, mode, numeric owner/group or POSIX access ACL on retry,
+installation stops for the administrator to reconcile both; neither is
+overwritten. After the unit is updated, the witness is atomically retired;
+interrupted cleanup can leave a root-only `.wirelogd-source-retired.*`
+directory for secure inspection. Source migration comparison requires GNU
+tar with POSIX ACL support. The sample itself is refreshed on
+re-install, so new defaults stay visible.
 
 `just uninstall` removes the installed files, including the unit
 file — with or without a running systemd manager. Stopping and
@@ -138,24 +153,52 @@ denies the start by design).
 
 Upgrades from the old layout — whose live configuration lived in
 `/etc/wirelogd/config.json` as a regular package file — migrate that
-file to `/etc/wirelogd/wirelogd.json`: the preinst stages a copy under
-`/var/lib/wirelogd` while the old file still exists (the unpack of the
-new version deletes the old path, with no new package file written in
-its place), and the postinst lands the staged copy only when no live
-configuration exists, keeping the file's own permissions and
-ownership. If the unpack fails, the postrm `abort-upgrade` discards
-the stage and a retry re-captures the old file as it is then, so a
-half-finished upgrade never shadows edits the administrator made in
-the meantime; an administrator-provided live file always wins. The
-packaged sample under `/usr/share` refreshes on every upgrade; the
-live configuration is never touched again.
+file to `/etc/wirelogd/wirelogd.json`. Before unpack, preinst saves the
+file and its parent directory's metadata in a root-only archive under
+`/var/lib/.wirelogd-config-migration-v1`. Unpack may remove the old path
+and its directory. A failed unpack retains the archive. A retry refreshes
+it from the current legacy file, even if a live path already exists.
+Before replacing a different archive, preinst preserves the earlier
+version as a root-only `previous-<digest>.tar` in the migration directory.
+The live path is not replaced.
+
+Configure restores the old directory's ownership, permissions and ACLs
+if the directory is missing. An existing directory keeps its metadata.
+Configure publishes the complete file with its original metadata via
+a hard link and removes the archive once publication is durable. A retry
+can recognize a link it previously published. If a different live path
+exists, including a dangling symlink, configure keeps it and normally
+succeeds, retaining the archive for the administrator to reconcile
+securely. If a symlink resolves to the removed legacy file, configure
+instead stops until its target is restored or the paths are reconciled;
+the symlink and archive remain untouched. An
+unrecognized same-name publication object still stops configure without
+changing either object. If the existing directory's access settings differ
+from the archive,
+configure stops before publication. Migration also stops on unsafe or
+unrecognized state, such as a previous
+`/var/lib/wirelogd/pending-config.json`; move that object aside securely
+after checking its contents and retry. Migration requires real,
+root-owned directories and a regular legacy file writable only by root.
+
+Purge preserves migration archives, live configuration and unrelated
+administrator files; recover and remove the archives manually when no
+longer needed. A damaged archive does not block helper-state cleanup.
+Failed or interrupted attempts can leave root-only scratch copies under
+`/var/lib` or `/etc`.
+After verifying the live configuration or recovering the archive,
+administrators can inspect and remove those copies securely. Without an
+archive or a live file, configure stops if it finds a prepared
+publication copy, so that copy can be checked before bootstrapping.
+The packaged sample under `/usr/share` refreshes on every upgrade.
 
 An upgrade never re-applies the preset policy: the enable state the
 administrator left on disk — the unit's wants symlink — is kept exactly
-as-is and only registered with `deb-systemd-helper update-state`, so
-later helper invocations honour the disk state instead of the preset
-(disabling between the unpack and the configure sticks, and so does
-enabling). The service restart goes through `deb-systemd-invoke
+as-is and only registered with `deb-systemd-helper update-state`.
+With `systemctl` available, later helper enable operations honour the
+registered disk state instead of the preset; without it, helper enable
+may recreate the wants symlink. Disabling or enabling between unpack
+and configure itself sticks. The service restart goes through `deb-systemd-invoke
 try-restart`, which only acts when systemd runs as PID 1, can be
 vetoed by `policy-rc.d`, and only restarts a service that is running:
 a stopped service stays stopped, and a disabled but running service

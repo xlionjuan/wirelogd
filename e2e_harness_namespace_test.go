@@ -73,10 +73,24 @@ func TestE2ENamespaceHelperHandoff(t *testing.T) {
 	if out, err := exec.Command("unshare", "--user", "--map-root-user", "--net", "true").CombinedOutput(); err != nil {
 		t.Skipf("unprivileged user/network namespaces unavailable: %v: %s", err, out)
 	}
-	cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", "bash", "-c", `exec 3</proc/thread-self/ns/net; export E2E_NETNS_FD=3; exec "$@"`, "bash", os.Args[0], "-test.run=^TestE2ENamespaceHelperHandoff$")
+	cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", "bash", "scripts/e2e/namespace-helper.sh", "/proc/thread-self/ns/net", os.Args[0], "-test.run=^TestE2ENamespaceHelperHandoff$")
 	cmd.Env = append(os.Environ(), "E2E_TEST_HELPER_HANDOFF=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("namespace helper handoff: %v: %s", err, out)
+	}
+}
+
+func TestE2ENamespaceHelperOpenFailure(t *testing.T) {
+	regular, err := os.Open("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer regular.Close()
+	cmd := exec.Command("bash", "scripts/e2e/namespace-helper.sh", t.TempDir()+"/missing", "bash", "-c", "echo CHILD-LAUNCHED")
+	cmd.ExtraFiles = []*os.File{regular} // Preexisting fd 3 must not make an open failure succeed.
+	out, err := cmd.CombinedOutput()
+	if err == nil || strings.Contains(string(out), "CHILD-LAUNCHED") {
+		t.Fatalf("failed open launched child or succeeded: error=%v output=%s", err, out)
 	}
 }
 

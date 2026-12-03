@@ -8,9 +8,26 @@ of it sits behind the `e2e` build tag, so `go test ./...` and
 
 ## How to run
 
+Both real-kernel entrypoints require the private mount and network namespace
+handoff and fail before wgctrl, `ip`, or daemon startup when it is invalid;
+a network namespace descriptor alone is insufficient.
+
+**Isolation warning:** a network namespace alone does not isolate wgctrl's
+userspace socket path. The helper masks `/run` with a private
+read-only tmpfs and creates an empty `wireguard` directory; the Go guard
+verifies the actual mount and both namespace handoffs.
+This boundary trusts the runner and its children not to change namespaces and
+does not protect against malicious same-UID processes.
+
 ```
 just test-e2e
 ```
+
+For a shorter, explicitly partial check of the runner, daemon and first real
+handshake, run `scripts/e2e/run-e2e.sh --kernel-smoke`. It reports `PARTIAL`,
+not a full-suite pass. For a non-root run, if unprivileged namespaces are
+unavailable it exits 77 without attempting sudo. It does not replace the full
+suite.
 
 `scripts/e2e/run-e2e.sh` builds the daemon and the race-instrumented
 e2e test binary first — outside any isolation, so a namespace without
@@ -20,18 +37,25 @@ and runs the prebuilt test binary inside it:
 
 | Path | Command | Where it applies |
 | ---- | ------- | ---------------- |
-| Already privileged | `unshare --net` | CI jobs, root shells |
-| Unprivileged user namespaces | `unshare --user --map-root-user --net` | Most modern Linux desktops; kernel WireGuard accepts administration from the user namespace that owns the network namespace |
-| Passwordless sudo | `sudo -n unshare --net` | CI runners |
-| None of these | — | The script prints `E2E REPORT: UNMET PREREQUISITE`, runs only the controlled-snapshot suite, and exits 77 |
+| Already privileged | `unshare --net --mount --propagation unchanged` | CI jobs or root shells; not validated here |
+| Unprivileged user namespaces | `unshare --user --map-root-user --net --mount --propagation unchanged` | Systems that permit user namespaces |
+| Passwordless sudo | `sudo -n ... unshare --net --mount --propagation unchanged` | CI path; not validated here |
+| None of these | — | In full mode, the script runs only the controlled-snapshot suite and exits 77 if it succeeds; in smoke mode, it exits 77 without running tests |
 
-After `unshare` succeeds, a trusted shell helper in the new namespace
-opens `/proc/thread-self/ns/net` and passes its open descriptor to the
-test binary as `E2E_NETNS_FD`. Before any `ip` operation, the kernel
-scenario verifies that the descriptor is a network namespace and its
-device and inode match the current thread's network namespace. Missing,
-invalid or mismatched descriptors fail closed. The sudo path uses
-`sudo -n` before unshare, and opens the descriptor only afterwards.
+Before `unshare`, the runner opens the original mount and network
+namespace descriptors as FDs 6 and 7. In the new namespaces, the trusted
+helper first makes mount propagation private, masks `/run` with read-only
+tmpfs, then opens the current network namespace as FD 3 (`E2E_NETNS_FD`) and
+current mount and network namespaces as FDs 8 and 9. Before wgctrl, `ip`, or
+daemon startup, the Go guard checks both old and new namespace descriptors,
+their identity against the executing thread, and the actual socket-path mount.
+Missing, invalid or mismatched descriptors fail closed. The sudo
+path opens FDs 6 and 7 after sudo but before unshare; it is not validated.
+
+The socket-isolation regression separately probes whether its required nested
+user, network and mount namespaces are available. A known unavailable
+prerequisite is reported as `UNMET PREREQUISITE` and skipped, not counted as
+verified; unexpected probe errors and any later helper or guard failures fail.
 
 This is protection against accidental misuse, not a security boundary:
 a malicious same-privilege actor controlling the launcher or descriptor
@@ -46,14 +70,18 @@ the full privileged suite runs with `-test.v` — `go test` prints
 `t.Skipf` messages only in verbose mode, so without it a skipped
 kernel scenario would be invisible and the run would look green —
 and the script greps the captured log for the `UNMET PREREQUISITE`
-marker, exiting 77 on any hit. That covers both the kernel scenario
-refusing an unconfirmed namespace and a privilege path that exists
-but cannot run a kernel scenario for another reason (for example a
-kernel without the WireGuard module). The exit-77 classification
-therefore describes a run whose tests succeeded; any failure keeps
-its own status first. The controlled-only fallback is not verbose —
-nothing can skip there, and a failing fallback run likewise keeps its
-own status. GitHub's `E2E` workflow (`workflow_dispatch`,
+marker, exiting 77 on any hit. A missing, invalid or mismatched namespace
+descriptor is instead a test failure: the runner reports `FAIL`, normally
+with exit 1. A successfully established namespace may still be unable to run
+a kernel scenario for another reason (for example a kernel without the
+WireGuard module). When a completed suite reports an unmet prerequisite,
+the runner exits 77 only after the test process succeeds; this is not a
+full verification pass because at least one required check was skipped.
+In full mode with no privilege path, the controlled-only fallback runs
+without verbose output and exits 77 only if it succeeds; a failure keeps
+its own status. For a non-root smoke run, if unprivileged namespaces are
+unavailable, the runner exits 77 before starting any tests and does not try
+sudo. GitHub's `E2E` workflow (`workflow_dispatch`,
 `.github/workflows/e2e.yml`) runs the same recipe on a hosted runner,
 where the sudo path applies; there is no separate workflow precheck,
 so the runner alone classifies the result.

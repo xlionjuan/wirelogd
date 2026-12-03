@@ -31,6 +31,7 @@ package main
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -389,27 +390,44 @@ func TestE2EPairSetupCleansUpAfterPartialCreation(t *testing.T) {
 	// A foreign interface already owns the right side's name, so the
 	// pair setup must fail on its second `ip link add`.
 	const rightName = "wgpsright"
-	if err := runIP(t, "link", "add", rightName, "type", "dummy"); err != nil {
+	if err := runIP(t, "link", "add", rightName, "type", "wireguard"); err != nil {
 		t.Fatalf("pre-create the colliding interface %s: %v", rightName, err)
 	}
 	t.Cleanup(func() { _ = runIP(t, "link", "del", rightName) })
 
 	pair := e2eNewPair(t, "wgpsleft", rightName, "10.78.0.1", "10.78.0.2", 21000, 21001)
+	interfaceExists := func(t *testing.T, name string) bool {
+		t.Helper()
+		interfaces, err := net.Interfaces()
+		if err != nil {
+			t.Fatalf("list interfaces: %v", err)
+		}
+		for _, iface := range interfaces {
+			if iface.Name == name {
+				return true
+			}
+		}
+		return false
+	}
 	t.Run("second interface creation fails", func(t *testing.T) {
-		if err := e2eCreatePair(t, wg, pair, 0); err == nil {
-			t.Fatalf("the pair setup should fail when %s already exists", rightName)
+		err := e2eCreatePair(t, wg, pair, 0)
+		if err == nil || !strings.Contains(err.Error(), "create the WireGuard interface "+rightName+":") || !strings.Contains(err.Error(), "File exists") {
+			t.Fatalf("expected a collision creating the second interface %s, got: %v", rightName, err)
+		}
+		if !interfaceExists(t, pair.left.name) {
+			t.Fatalf("the first interface %s was not created before the collision", pair.left.name)
 		}
 	})
 
 	// The subtest's cleanups have run by now. The left interface —
 	// created before the failure — must already be gone: every
 	// successful link add owns its own cleanup (review T4).
-	if err := runIP(t, "link", "del", pair.left.name); err == nil {
+	if interfaceExists(t, pair.left.name) {
 		t.Fatalf("the left interface %s survived the failed pair setup: a partial creation must be cleaned up", pair.left.name)
 	}
 	// The colliding interface belongs to this test, not to the pair
 	// setup: a failed add never deletes an interface it did not create.
-	if err := runIP(t, "link", "show", rightName); err != nil {
-		t.Fatalf("the colliding interface %s must survive the failed pair setup: %v", rightName, err)
+	if !interfaceExists(t, rightName) {
+		t.Fatalf("the colliding interface %s must survive the failed pair setup", rightName)
 	}
 }

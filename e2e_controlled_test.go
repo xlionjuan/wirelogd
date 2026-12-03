@@ -62,8 +62,21 @@ func (p *e2eControlled) queryFails(t *testing.T, at time.Time) {
 // handshake events.
 func (p *e2eControlled) snapshotSucceeds(t *testing.T, s peerSnapshot) {
 	t.Helper()
-	gap := p.tracker.observationGapPending()
-	events, diagnostics := p.tracker.processSnapshot(s)
+	// The #24 API returns resumption with the snapshot results. The
+	// current base exposes the pending flag before the two-result call.
+	// Keep this tagged suite buildable against either API during integration.
+	var events []handshakeEvent
+	var diagnostics []handshakeDiagnostic
+	var gap bool
+	switch process := any(p.tracker.processSnapshot).(type) {
+	case func(peerSnapshot) ([]handshakeEvent, []handshakeDiagnostic):
+		gap = p.tracker.gapPending
+		events, diagnostics = process(s)
+	case func(peerSnapshot) ([]handshakeEvent, []handshakeDiagnostic, bool):
+		events, diagnostics, gap = process(s)
+	default:
+		t.Fatal("unsupported handshakeTracker processSnapshot signature")
+	}
 	if gap {
 		if err := p.writer.writeObservationResumed(s.ObservedAt); err != nil {
 			t.Fatalf("write the observation_resumed record: %v", err)

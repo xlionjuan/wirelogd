@@ -33,11 +33,27 @@
 
 set -euo pipefail
 
+smoke=false
+case "${1:-}" in
+    '') ;;
+    --kernel-smoke) smoke=true ;;
+    *) echo 'Usage: run-e2e.sh [--kernel-smoke]' >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then
+    echo 'Usage: run-e2e.sh [--kernel-smoke]' >&2
+    exit 2
+fi
+
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/wirelogd-e2e.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+if work="$(mktemp -d "${TMPDIR:-/tmp}/wirelogd-e2e.XXXXXX")"; then
+    trap 'rm -rf "$work"' EXIT
+else
+    status=$?
+    echo "E2E REPORT: FAIL — creating the temporary directory failed (exit $status)." >&2
+    exit "$status"
+fi
 
 report="$work/e2e-output.log"
 
@@ -69,18 +85,30 @@ fi
 # is the suite's own ceiling: the kernel scenario waits out the
 # 300-second suppression threshold for real.
 suite=("$work/wirelogd-e2e.test" -test.v -test.count=1 -test.timeout=30m)
-# This shell executes only after unshare succeeded. Descriptor 3 remains
-# open across exec; no descriptor needs to cross the sudo boundary.
-namespace_helper=(bash -c 'exec 3</proc/thread-self/ns/net; export E2E_NETNS_FD=3; exec "$@"' bash)
+if "$smoke"; then
+    suite+=(-test.run '^TestE2ERealKernelHandshakeAuditing$/(namespace_without_devices_emits_nothing|first_handshake_over_real_traffic)$')
+fi
+# Preserve the runner's original namespaces across unshare. The helper opens
+# the corresponding new descriptors after the private mount is installed.
+exec 6</proc/thread-self/ns/mnt
+exec 7</proc/thread-self/ns/net
+namespace_helper=(bash "$root/scripts/e2e/namespace-helper.sh" --mount-wireguard)
 
 # run_suite runs one suite invocation through tee and returns its exit
 # status, so a failing unshare or a failing suite reaches the
 # classification below instead of tripping set -e mid-script
 # (review T3).
 run_suite() {
-    local rc=0
-    "$@" 2>&1 | tee "$report" || rc=$?
-    return "$rc"
+    local -a results
+    if "$@" 2>&1 | tee "$report"; then
+        return 0
+    else
+        results=("${PIPESTATUS[@]}")
+    fi
+    if [ "${results[0]}" -ne 0 ]; then
+        return "${results[0]}"
+    fi
+    return "${results[1]}"
 }
 
 report_fail() {
@@ -90,15 +118,20 @@ report_fail() {
 status=0
 if [ "$(id -u)" -eq 0 ]; then
     echo "==> running the e2e suite as root in a fresh network namespace"
-    run_suite unshare --net "${namespace_helper[@]}" "${suite[@]}" || status=$?
-elif unshare --user --map-root-user --net true 2>/dev/null; then
+    run_suite unshare --net --mount --propagation unchanged "${namespace_helper[@]}" "${suite[@]}" || status=$?
+elif unshare --user --map-root-user --net --mount --propagation unchanged true 2>/dev/null; then
     echo "==> running the e2e suite through an unprivileged user + network namespace"
-    run_suite unshare --user --map-root-user --net "${namespace_helper[@]}" "${suite[@]}" || status=$?
+    run_suite unshare --user --map-root-user --net --mount --propagation unchanged "${namespace_helper[@]}" "${suite[@]}" || status=$?
+elif "$smoke"; then
+    echo 'E2E REPORT: UNMET PREREQUISITE — unprivileged namespaces unavailable for kernel smoke.' >&2
+    exit 77
 elif sudo -n true 2>/dev/null; then
     echo "==> running the e2e suite through sudo in a fresh network namespace"
-    run_suite sudo -n env PATH="$PATH" E2E_WIRELOGD_BIN="$E2E_WIRELOGD_BIN" unshare --net "${namespace_helper[@]}" "${suite[@]}" || status=$?
+    # sudo may close inherited descriptors: open the pre-unshare namespace
+    # descriptors after sudo and before unshare, rather than relying on -C.
+    run_suite sudo -n env PATH="$PATH" E2E_WIRELOGD_BIN="$E2E_WIRELOGD_BIN" bash -c 'set -e; exec 6</proc/thread-self/ns/mnt; exec 7</proc/thread-self/ns/net; exec unshare --net --mount --propagation unchanged "$@"' bash "${namespace_helper[@]}" "${suite[@]}" || status=$?
 else
-    echo "E2E REPORT: UNMET PREREQUISITE — no privilege path to a dedicated network namespace." >&2
+    echo "No privilege path to a dedicated network namespace." >&2
     echo "  Tried: root, unshare --user --map-root-user --net, passwordless sudo." >&2
     echo "  The kernel WireGuard scenario needs CAP_NET_ADMIN over a throwaway" >&2
     echo "  network namespace. Running only the controlled-snapshot suite; the" >&2
@@ -108,6 +141,7 @@ else
         report_fail "$status"
         exit "$status"
     fi
+    echo "E2E REPORT: UNMET PREREQUISITE — no privilege path to a dedicated network namespace." >&2
     exit 77
 fi
 
@@ -121,7 +155,23 @@ if [ "$status" -ne 0 ]; then
     exit "$status"
 fi
 if grep -q 'UNMET PREREQUISITE' "$report"; then
-    echo "E2E REPORT: UNMET PREREQUISITE — at least one kernel scenario could not run; see the skip messages above." >&2
+    echo "E2E REPORT: UNMET PREREQUISITE — at least one required verification did not run; see the skip messages above." >&2
     exit 77
+else
+    grep_status=$?
+    if [ "$grep_status" -ne 1 ]; then
+        echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
+        exit "$grep_status"
+    fi
 fi
-echo "E2E REPORT: PASS — the kernel WireGuard scenario ran to completion."
+if "$smoke"; then
+    for phase in namespace_without_devices_emits_nothing first_handshake_over_real_traffic; do
+        if ! grep -Fq -- "--- PASS: TestE2ERealKernelHandshakeAuditing/$phase " "$report"; then
+            echo "E2E REPORT: FAIL — kernel smoke phase $phase did not pass." >&2
+            exit 1
+        fi
+    done
+    echo 'E2E REPORT: PARTIAL — kernel smoke passed; the full suite did not run.'
+else
+    echo "E2E REPORT: PASS — the kernel WireGuard scenario ran to completion."
+fi

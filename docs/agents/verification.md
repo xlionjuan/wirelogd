@@ -14,6 +14,10 @@
 - If `golangci-lint` is unavailable, run `go vet ./...` as the fallback
   static check, skip `lint` and `fmt-check`, and state in the PR body that
   the linter itself could not be run.
+- **Isolation:** kernel entrypoints validate the private mount and network
+  namespace handoff before wgctrl, ip, or daemon startup. A shorter
+  `scripts/e2e/run-e2e.sh --kernel-smoke` run reports only a partial result;
+  it does not replace the full suite. See `docs/e2e-verification.md`.
 - Do not treat E2E as a pre-completion requirement. `just test-e2e` runs
   the tagged E2E suite through `scripts/e2e/run-e2e.sh`, which builds
   the daemon and the race-instrumented test binary outside isolation,

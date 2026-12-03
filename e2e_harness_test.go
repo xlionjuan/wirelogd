@@ -8,9 +8,10 @@
 // The kernel scenario runs inside one network namespace provided by
 // scripts/e2e/run-e2e.sh: everything it creates — interfaces, routes,
 // the daemon under test — lives in that namespace and disappears with
-// it. Outside such a namespace the scenario reports an unmet
-// prerequisite instead of touching the host, and the controlled suite
-// runs the same audit pipeline the daemon runs with injected snapshots.
+// it. An absent or invalid namespace handoff fails the test before
+// network operations; the controlled suite runs the same audit pipeline
+// with injected snapshots. A network namespace alone does not isolate
+// userspace WireGuard sockets in the shared filesystem.
 
 package main
 
@@ -29,6 +30,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
@@ -143,6 +145,10 @@ func parseAuditStream(data []byte) e2eAudit {
 	}
 	for scanner.Scan() {
 		line := scanner.Text()
+		if !utf8.ValidString(line) {
+			out.malformed = append(out.malformed, line)
+			continue
+		}
 		if strings.TrimSpace(line) == "" {
 			out.blankLines++
 			continue
@@ -225,6 +231,21 @@ func TestE2EAuditStreamParsing(t *testing.T) {
 			if len(a.malformed) != 1 || len(a.handshakes) != 0 {
 				t.Errorf("invalid JSON line %q was accepted: %s", raw, a.describe())
 			}
+		}
+	})
+
+	t.Run("invalid UTF-8 in a JSON string is rejected", func(t *testing.T) {
+		raw := "{\"event\":\"observation_resumed\",\"extra\":\"\xff\"}\n"
+		a := parseAuditStream([]byte(raw))
+		if len(a.malformed) != 1 || len(a.resumed) != 0 {
+			t.Fatalf("invalid UTF-8 was accepted: %s", a.describe())
+		}
+	})
+
+	t.Run("valid UTF-8 in a JSON string is accepted", func(t *testing.T) {
+		a := parseAuditStream([]byte("{\"event\":\"observation_resumed\",\"extra\":\"雪\"}\n"))
+		if len(a.malformed) != 0 || len(a.resumed) != 1 {
+			t.Fatalf("valid UTF-8 was rejected: %s", a.describe())
 		}
 	})
 
@@ -333,6 +354,13 @@ func e2eSkipUnmet(t *testing.T, format string, args ...any) {
 func e2eRequireKernelWireGuard(t *testing.T) *wgctrl.Client {
 	t.Helper()
 
+	// Validate the actual socket path and namespace handoff before wgctrl,
+	// interface creation, or daemon startup. Trusted test processes and
+	// daemons must not change namespaces after the runner's exec.
+	if err := e2eCheckWireGuardHandoff(); err != nil {
+		t.Fatalf("refusing kernel E2E: socket isolation is not verified: %v", err)
+	}
+
 	if err := e2eCheckNetnsFD(os.Getenv(e2eRunnerNetnsEnv)); err != nil {
 		t.Fatalf("refusing network operations: %v — run through `just test-e2e`", err)
 	}
@@ -374,10 +402,11 @@ func runIP(t *testing.T, args ...string) error {
 	t.Helper()
 	var out strings.Builder
 	cmd := exec.Command("ip", args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
 		t.Logf("ip %s failed: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(out.String()))
-		return err
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(out.String()))
 	}
 	return nil
 }
@@ -602,6 +631,11 @@ type e2eDaemon struct {
 // configuration for a specific phase.
 func startE2EDaemon(t *testing.T, dir, tag string, extraArgs ...string) *e2eDaemon {
 	t.Helper()
+	// Recheck immediately before the trusted daemon inherits this process's
+	// mount and network namespaces across exec.
+	if err := e2eCheckWireGuardHandoff(); err != nil {
+		t.Fatalf("refusing daemon startup: socket isolation is not verified: %v", err)
+	}
 	bin := e2eDaemonBinary(t)
 	d := &e2eDaemon{
 		auditPath:  filepath.Join(dir, tag+"-audit.jsonl"),

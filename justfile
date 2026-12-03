@@ -72,6 +72,18 @@ mod-tidy:
 # that dependency downloads cannot mask an untidy go.mod/go.sum.
 verify: mod-tidy deps fmt-check vet lint build test vulncheck
 
+# Build a snapshot without publishing or overwriting an existing dist.
+release-snapshot:
+    test ! -e dist || { printf '%s\n' 'dist already exists; move it aside before building a snapshot' >&2; exit 1; }
+    goreleaser release --snapshot --skip=publish
+
+# Verify artifacts from a separate release or snapshot build.
+release-verify dist="dist":
+    bash scripts/release/verify-artifacts.sh {{ quote(dist) }}
+
+# Build first, then inspect the resulting artifacts, without nesting just.
+release-snapshot-check: release-snapshot release-verify
+
 # Remove build artifacts
 clean:
     rm -f {{ binary }}

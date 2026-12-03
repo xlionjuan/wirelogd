@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: "1.27.4"
+          cache: true
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
+        with:
+          version: v2.15.0
+          install-only: true
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        with:
+          tool: just@1.59.0
+          fallback: none
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de  # v7.3.0
+        with:
+          version: v2.20.3
+          install-only: true
+      - name: Check artifact inspection prerequisites
+        run: |
+          for tool in awk basename chmod cmp cpio dirname dpkg-deb env git grep jq mkdir mktemp readelf rm rpm rpm2cpio sha256sum tar timeout uname; do
+            command -v "$tool" || { printf 'Missing required tool: %s\n' "$tool" >&2; exit 1; }
+          done
+      - name: Run CI checks
+        run: |
+          just verify
+          just clean
+      - name: Build and inspect snapshot without publishing
+        run: just release-snapshot-check
+
+  tag-check:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate stable release tag and trusted ancestry
+        env:
+          TAG: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$REF" == "refs/tags/$TAG" ]]
+          [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$(git rev-parse HEAD)" ]]
+          [[ "$(git rev-parse "$EVENT_SHA^{commit}")" == "$(git rev-parse HEAD)" ]]
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: "1.27.4"
+          cache: true
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
+        with:
+          version: v2.15.0
+          install-only: true
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        with:
+          tool: just@1.59.0
+          fallback: none
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de  # v7.3.0
+        with:
+          version: v2.20.3
+          install-only: true
+      - name: Check artifact inspection prerequisites
+        run: |
+          for tool in awk basename chmod cmp cpio dirname dpkg-deb env git grep jq mkdir mktemp readelf rm rpm rpm2cpio sha256sum tar timeout uname; do
+            command -v "$tool" || { printf 'Missing required tool: %s\n' "$tool" >&2; exit 1; }
+          done
+      - name: Run CI checks
+        run: |
+          just verify
+          just clean
+      - name: Build tagged artifacts without publishing
+        env:
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+        run: |
+          test ! -e dist
+          goreleaser release --skip=publish
+      - name: Inspect tagged artifacts
+        run: just release-verify
+      - name: Publish inspected artifacts
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          version=${TAG#v}
+          assets=()
+          for arch in amd64 arm64; do
+            for extension in tar.gz deb rpm; do
+              file="dist/wirelogd_${version}_linux_${arch}.${extension}"
+              [[ -f "$file" && ! -L "$file" ]]
+              assets+=("$file")
+            done
+          done
+          [[ ${#assets[@]} -eq 6 && -f dist/checksums.txt && ! -L dist/checksums.txt ]]
+          [[ $(awk 'END {print NR}' dist/checksums.txt) -eq 6 ]]
+          gh release create "$TAG" --verify-tag --generate-notes "${assets[@]}" dist/checksums.txt

@@ -41,6 +41,75 @@ separate entry point for privileged integration tests.
 `format` is the mutating counterpart of `fmt-check` (run it locally, never
 in verification), and `clean` removes the built binary.
 
+## Release artifacts
+
+A GoReleaser snapshot has produced artifacts, but the release workflow and
+final acceptance are not yet verified end to end. Final release acceptance
+depends on integration of #26, #27 and #28, including the clean-install,
+upgrade, migration and real WireGuard checks appropriate to those changes.
+Verify their actual results before any official release; an artifact
+inspection alone does not prove package installation or service behavior.
+
+For the candidate commit, record links and conclusions for:
+
+- #27's real-kernel integration run: confirm the tested commit and that the
+  kernel scenario actually passed; a skip or unmet prerequisite is not a pass.
+- #26's clean-install and upgrade results: confirm package, architecture and
+  distribution, service account and startup behavior, and preservation of an
+  edited live configuration. Check RPM separately from Debian.
+- #26's old-layout migration results: confirm the edited legacy configuration
+  and its permissions survive, including the reported interrupted-upgrade
+  cases; use the detailed installation checks below to assess the evidence.
+- #28's documentation and log-migration review: confirm the documented
+  instructions and consumer migration match the integrated candidate.
+
+Use the issue/PR verification records or retained run logs for these results;
+record missing, skipped or mismatched-SHA evidence as incomplete rather than
+inferring success from CI or rerunning a prohibited test.
+
+A clean checkout with no existing `dist` can run `just release-snapshot-check`:
+it builds a non-publishing snapshot, then inspects the actual tar.gz, deb and
+rpm artifacts for Linux amd64 and arm64. `just release-verify` inspects an
+existing `dist` without rebuilding. The verifier checks SHA-256 checksums,
+ELF architecture and original executable modes, package metadata, absence of
+`/usr/local` payloads, service, configuration and maintainer
+scripts. It compares the full commit in `metadata.json` with HEAD, and checks
+its version against filenames and Debian/RPM version fields. Only stable
+release versions and the default snapshot template are supported; other
+versions fail closed. It runs the native-architecture binary with `-version`
+and default configuration and logging; run this only on trusted artifacts.
+The other architecture's binary version behavior is not executed or proven.
+Matching metadata to HEAD does not prove that either binary was built from it.
+The verifier requires `awk`, `basename`, `chmod`, `cmp`, `cpio`, `dirname`,
+`dpkg-deb`, `env`, `git`, `grep`, `jq`, `mkdir`, `mktemp`, `readelf`, `rm`,
+`rpm`, `rpm2cpio`, `sha256sum`, `tar`, `timeout` and `uname`; the build also
+needs GoReleaser v2.20.3, Go and just. Missing tools fail the check rather
+than being installed by the workflow.
+
+The workflow runs `just verify` and snapshot inspection on PRs and main
+pushes with read-only contents permission. Stable `vMAJOR.MINOR.PATCH` tag
+pushes run a separate job with `contents: write`: it validates the strict tag
+and its commit against the event and main ancestry, runs the same gate, builds
+with `goreleaser release --skip=publish`, and inspects the resulting artifacts.
+Only then does `gh release create --verify-tag --generate-notes` upload the
+same six version-named artifacts and `checksums.txt`, without rebuilding.
+The token is passed to the publication step via `GH_TOKEN`. A failed or
+incomplete run is not proof of a complete release; release creation and asset
+uploads are not atomic, so inspect GitHub for a partial release before retrying.
+
+Before an official release, the owner should establish protected tags and
+trusted workflow provenance (including any environment protections), and
+verify the actual artifacts and dependent integration checks above. These are
+external release prerequisites, not a reason to disable the implementation.
+Only push an explicit stable version tag after that review; the push triggers
+publication. No tag or release is created by the snapshot workflow.
+
+RPM packages intend `/usr/bin/wirelogd` and a `config|noreplace` live config;
+the RPM hook does not enable or start on first install. The current Debian
+hook instead enables according to its helper/preset policy and may start,
+and a source install defaults to `/usr/local` and can enable/start. Do not
+assume first-install behavior is identical across installation methods.
+
 ## Installation materials
 
 `install` and `uninstall` are deployment recipes: they need a Linux system

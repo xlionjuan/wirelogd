@@ -133,6 +133,27 @@ no trace. Pass the same prefix you installed with
 (`just uninstall /opt/wl`). It preserves the service account and the
 live configuration.
 
+### Release packages
+
+The release configuration targets Linux amd64 and arm64 tarballs, Debian
+packages and RPM packages, with a `checksums.txt` SHA-256 manifest. Names
+follow `wirelogd_<version>_linux_<arch>` with `.tar.gz`, `.deb` or `.rpm`.
+Package binaries go under `/usr/bin`, unlike the default source install
+under `/usr/local/bin`. RPM installs the live configuration at
+`/etc/wirelogd/wirelogd.json` as `config|noreplace`; its first install does
+not enable or start the service. Debian first-install behavior differs as
+explained below. These are configuration and script intentions, not a claim
+that GoReleaser artifacts or installation and upgrade behavior have been
+verified in a real release.
+
+The release workflow builds non-publishing snapshots for pull requests and
+pushes to `main`. A stable `vMAJOR.MINOR.PATCH` tag runs a separate tagged
+release job: after ancestry, checks and artifact inspection pass, it publishes
+the same six artifacts and checksum manifest without rebuilding. Before an
+official release, the owner must arrange protected tags and trusted workflow
+provenance and review the #26, #27 and #28 integration results. See
+`docs/agents/verification.md` for the release procedure and prerequisites.
+
 ### Debian package
 
 The Debian package ships the executable to `/usr/bin/wirelogd`, the unit

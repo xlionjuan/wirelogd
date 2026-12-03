@@ -1,0 +1,273 @@
+//go:build e2e
+
+package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// e2eCheckWireGuardHandoff checks the literal wgctrl path. The trusted
+// runner and daemon must not create or join another mount namespace.
+func e2eCheckWireGuardHandoff() error {
+	info, err := os.Lstat("/var/run")
+	if err != nil {
+		return fmt.Errorf("inspect /var/run: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("/var/run is not the expected symlink")
+	}
+	resolved, err := filepath.EvalSymlinks("/var/run")
+	if err != nil || resolved != "/run" {
+		return fmt.Errorf("/var/run does not resolve to /run: %q: %v", resolved, err)
+	}
+	return e2eCheckFixtureHandoff("/var/run/wireguard", "/run")
+}
+
+// e2eCheckFixtureHandoff verifies the mount and namespace descriptors in the
+// executing process. Callers must supply a trusted expected mountpoint.
+func e2eCheckFixtureHandoff(target, mountpoint string) error {
+	for _, ns := range []struct {
+		outer, inner int
+		kind         uintptr
+		name         string
+	}{
+		{6, 8, syscall.CLONE_NEWNS, "mnt"},
+		{7, 9, syscall.CLONE_NEWNET, "net"},
+	} {
+		var outer, inner, current syscall.Stat_t
+		for _, fd := range []int{ns.outer, ns.inner} {
+			kind, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), 0xb703, 0)
+			if errno != 0 || kind != ns.kind {
+				return fmt.Errorf("invalid %s namespace descriptor %d", ns.name, fd)
+			}
+		}
+		if err := syscall.Fstat(ns.outer, &outer); err != nil {
+			return err
+		}
+		if err := syscall.Fstat(ns.inner, &inner); err != nil {
+			return err
+		}
+		if err := syscall.Stat("/proc/thread-self/ns/"+ns.name, &current); err != nil {
+			return err
+		}
+		if outer.Dev == inner.Dev && outer.Ino == inner.Ino {
+			return fmt.Errorf("%s namespace did not change", ns.name)
+		}
+		if current.Dev != inner.Dev || current.Ino != inner.Ino {
+			return fmt.Errorf("%s namespace handoff does not match", ns.name)
+		}
+	}
+	fd, err := syscall.Open(target, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	dir := os.NewFile(uintptr(fd), target)
+	defer dir.Close()
+	var fs syscall.Statfs_t
+	if err := syscall.Fstatfs(fd, &fs); err != nil {
+		return err
+	}
+	if uint64(fs.Type) != 0x01021994 || fs.Flags&1 == 0 {
+		return fmt.Errorf("fixture is not read-only tmpfs")
+	}
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		return fmt.Errorf("fixture mount is not empty")
+	}
+	info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.Itoa(fd))
+	if err != nil {
+		return err
+	}
+	var mountID string
+	for _, line := range strings.Split(string(info), "\n") {
+		if strings.HasPrefix(line, "mnt_id:") {
+			mountID = strings.TrimSpace(strings.TrimPrefix(line, "mnt_id:"))
+		}
+	}
+	if mountID == "" {
+		return fmt.Errorf("fixture mount id missing")
+	}
+	mounts, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(mounts), "\n") {
+		parts := strings.Split(line, " - ")
+		if len(parts) != 2 {
+			continue
+		}
+		left, right := strings.Fields(parts[0]), strings.Fields(parts[1])
+		if len(left) < 6 || len(right) < 2 || left[0] != mountID {
+			continue
+		}
+		if left[4] != mountpoint || !strings.Contains(","+left[5]+",", ",ro,") || right[0] != "tmpfs" {
+			return fmt.Errorf("fixture mount identity or options mismatch")
+		}
+		for _, option := range left[6:] {
+			if strings.HasPrefix(option, "shared:") || strings.HasPrefix(option, "master:") || strings.HasPrefix(option, "propagate_from:") {
+				return fmt.Errorf("fixture mount is not private")
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("fixture mount id not found")
+}
+
+func TestE2ERejectInvalidMountDescriptor(t *testing.T) {
+	if os.Getenv("E2E_INVALID_MOUNT_DESCRIPTOR_CHILD") == "1" {
+		err := e2eCheckFixtureHandoff("/nonexistent", "/nonexistent")
+		if err == nil || !strings.Contains(err.Error(), "invalid mnt namespace descriptor 6") {
+			t.Fatalf("expected invalid mount descriptor refusal, got %v", err)
+		}
+		return
+	}
+	null, err := os.Open("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestE2ERejectInvalidMountDescriptor$")
+	cmd.ExtraFiles = []*os.File{null, null, null, null}
+	cmd.Env = append(os.Environ(), "E2E_INVALID_MOUNT_DESCRIPTOR_CHILD=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("invalid-descriptor child: %v: %s", err, output)
+	}
+}
+
+func TestE2EMountFixtureHandoff(t *testing.T) {
+	childMode := os.Getenv("E2E_MOUNT_FIXTURE_CHILD")
+	if childMode == "1" || childMode == "2" {
+		target := os.Getenv("E2E_MOUNT_FIXTURE_TARGET")
+		mountpoint := os.Getenv("E2E_MOUNT_FIXTURE_MOUNTPOINT")
+		if target == "/var/run/wireguard" && mountpoint == "/run" {
+			if err := e2eCheckWireGuardHandoff(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := e2eCheckFixtureHandoff(target, mountpoint); err != nil {
+			t.Fatal(err)
+		}
+		conn, err := net.Dial("unix", filepath.Join(target, "host.sock"))
+		if err == nil {
+			conn.Close()
+			t.Fatal("fixture host socket reachable")
+		}
+		f, err := os.OpenFile(filepath.Join(target, "forbidden"), os.O_CREATE|os.O_WRONLY, 0o600)
+		if err == nil {
+			f.Close()
+			t.Fatal("fixture mount accepted a write")
+		}
+		if err := e2eCheckFixtureHandoff(target, mountpoint+"-wrong"); err == nil {
+			t.Fatal("guard accepted an incorrect mountpoint")
+		}
+		if childMode == "1" {
+			// Model the daemon exec: reopen and explicitly pass the four
+			// namespace descriptors, then check the view in that child.
+			var files []*os.File
+			for _, fd := range []int{6, 7, 8, 9} {
+				file, err := os.Open("/proc/self/fd/" + strconv.Itoa(fd))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer file.Close()
+				files = append(files, file)
+			}
+			null, err := os.Open("/dev/null")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer null.Close()
+			cmd := exec.Command(os.Args[0], "-test.run=^TestE2EMountFixtureHandoff$")
+			cmd.ExtraFiles = append([]*os.File{null, null, null}, files...)
+			cmd.Env = append(os.Environ(), "E2E_MOUNT_FIXTURE_CHILD=2")
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("daemon-like exec: %v: %s", err, output)
+			}
+		}
+		return
+	}
+	if os.Getuid() == 0 {
+		t.Skip("fixture requires an unprivileged outer user")
+	}
+	base, err := os.MkdirTemp("/tmp", "wirelogd-45-handoff-fixture.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mountMode := "--mount-fixture"
+	guardTarget := target
+	if os.Getenv("E2E_MOUNT_FIXTURE_RUN") == "1" {
+		mountMode = "--mount-run-fixture"
+		if err := os.Mkdir(filepath.Join(target, "wireguard"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(base, "var"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../target", filepath.Join(base, "var", "run")); err != nil {
+			t.Fatal(err)
+		}
+		guardTarget = filepath.Join(base, "var", "run", "wireguard")
+	}
+	listener, err := net.Listen("unix", filepath.Join(guardTarget, "host.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	mnt, err := os.Open("/proc/thread-self/ns/mnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mnt.Close()
+	netns, err := os.Open("/proc/thread-self/ns/net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer netns.Close()
+	// Reserve 3–5 so ExtraFiles assigns outer mount/net namespaces to 6–7.
+	null, err := os.Open("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", "--mount", "--propagation", "unchanged", "bash", "scripts/e2e/namespace-helper.sh", mountMode, target, os.Args[0], "-test.run=^TestE2EMountFixtureHandoff$")
+	cmd.ExtraFiles = []*os.File{null, null, null, mnt, netns}
+	cmd.Env = append(os.Environ(), "E2E_MOUNT_FIXTURE_CHILD=1", "E2E_MOUNT_FIXTURE_TARGET="+guardTarget, "E2E_MOUNT_FIXTURE_MOUNTPOINT="+target)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fixture child: %v: %s", err, output)
+	}
+	if _, err := os.Lstat(filepath.Join(guardTarget, "host.sock")); err != nil {
+		t.Fatalf("outer fixture socket lost: %v", err)
+	}
+	unixListener, ok := listener.(*net.UnixListener)
+	if !ok {
+		t.Fatal("fixture listener is not Unix")
+	}
+	if err := unixListener.SetDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := unixListener.Accept()
+	if err == nil {
+		conn.Close()
+		t.Fatal("outer fixture socket received a connection")
+	}
+	if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+		t.Fatalf("check outer fixture socket: %v", err)
+	}
+}

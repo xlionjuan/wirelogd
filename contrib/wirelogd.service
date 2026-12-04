@@ -1,15 +1,56 @@
 [Unit]
-Description=WireGuard Logging
+Description=Wirelogd WireGuard handshake audit daemon
+Documentation=man:wirelogd(1)
 After=network.target
 
 [Service]
 Type=simple
 User=wirelogd
 Group=wirelogd
+ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/wirelogd.json
+Restart=on-failure
+
+# WireGuard device queries require CAP_NET_ADMIN in the user namespace that
+# owns the network namespace (GENL_UNS_ADMIN_PERM on WG_CMD_GET_DEVICE).
+# The requirement is stable across kernel versions but its source location
+# is not: through v6.18, including the kernels shipped by Debian 12 and
+# 13, the flag lives in the hand-written drivers/net/wireguard/netlink.c,
+# and from v6.19 on the op table is derived from generated code
+# (drivers/net/wireguard/generated/netlink.c, built from
+# Documentation/netlink/specs/wireguard.yaml). Ambient capabilities
+# grant exactly that capability to the dedicated account, so the daemon
+# needs neither root, nor a sudoers rule, nor read access to the
+# WireGuard key configuration under /etc/wireguard. Within this unit the
+# bounding set keeps CAP_NET_ADMIN the only capability the process can
+# ever hold.
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
-ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/config.json
-Restart=on-failure
+
+# A non-empty NLDEBUG turns on raw Netlink debug logging, which dumps
+# WireGuard key material to stderr. Keep it out of the service
+# environment even when drop-ins or the manager set it.
+UnsetEnvironment=NLDEBUG
+
+# The daemon reads /etc/wirelogd/wirelogd.json, polls the kernel over a
+# Netlink socket, and writes JSON Lines to stdout. The directives below
+# narrow this unit's execution environment rather than deny everything:
+# they make /usr, /boot and /etc read-only, hide /home, /root and
+# /run/user, give the service a private /tmp and /var/tmp, block new
+# privileges and namespaces and access to kernel tunables, modules
+# and logs, and allow
+# only the AF_NETLINK and AF_UNIX socket families. The Netlink channel
+# itself and CAP_NET_ADMIN stay available, so this sandbox constrains
+# where the daemon can write and which sockets it can open, not which
+# WireGuard operations it can perform.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

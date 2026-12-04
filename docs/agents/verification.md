@@ -65,6 +65,19 @@ the recipes themselves) on the narrowest surface that changed:
       printf '%s\n' "$script" | dash -n || exit 1
   done
   ```
+- Run `sh contrib/check-install-prefix-test.sh` to check both operations,
+  including aliases, symlinks and valid prefixes, without deploying files.
+  Also run `sh contrib/check-install-prefix-failure-test.sh` to check that
+  realpath failures are not mistaken for guard rejections, and
+  `sh contrib/check-install-prefix-layout-test.sh` to simulate a non-merged
+  `/usr` layout. Run `sh contrib/check-install-prefix-destinations-test.sh`
+  for descendant, symlink and path-component boundary checks. Also run
+  `sh contrib/check-install-prefix-intermediate-test.sh`,
+  `sh contrib/check-install-artifacts-test.sh`,
+  `sh contrib/check-install-recipe-guard-test.sh`, and
+  `sh contrib/check-install-prefix-later-failure-test.sh` for missing
+  intermediate components, final destination symlinks, recipe guard
+  wiring and later realpath errors.
 - Reject the pathological prefixes: `just install 'wire log'`,
   `just install 'a&b'`, `just install ''`, `just install opt/wl`,
   `just install /` and `just install //bin` must all exit 1 with the
@@ -83,7 +96,7 @@ the recipes themselves) on the narrowest surface that changed:
   `$prefix/share/man/man1/wirelogd.1`).
 - Exercise the Debian package in a disposable container with the layout
   `.goreleaser.yml` produces (executable in `/usr/bin`, unit in
-  `/lib/systemd/system`, sample in `/usr/share/wirelogd/config.json`,
+  `/usr/lib/systemd/system`, sample in `/usr/share/wirelogd/config.json`,
   preinst and postinst from contrib): install on a clean system without
   `/etc/wireguard`, `setfacl` or a pre-existing `wirelogd` account, then
   upgrade over it with a modified `/etc/wirelogd/wirelogd.json` and
@@ -96,6 +109,14 @@ the recipes themselves) on the narrowest surface that changed:
   in `/etc/wirelogd/wirelogd.json` while dpkg removes the old
   `/etc/wirelogd/config.json` path — the migration runs in the preinst,
   so its timing relative to the unpack is what the test proves.
+  The old package must list the unit at `/lib/systemd/system/wirelogd.service`;
+  after upgrade check the new package file list, the `/usr/lib/systemd/system`
+  unit exists and systemd can load it. Repeat with the old unit enabled and
+  disabled, inspect each wants-link target (including dangling links), and
+  verify the respective enable state and preserved local configuration.
+  Test merged `/usr` and, if supported, non-merged layouts; also cover masked
+  and locally overridden units and a split unpack/configure. These are
+  required upgrade checks, not a claim that they have already been run.
 - Break the first unpack attempt on purpose (a helper package that
   owns `/usr/share/wirelogd/config.json` makes dpkg refuse the
   overwrite) and confirm the failed attempt leaves **no live

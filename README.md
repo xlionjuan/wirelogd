@@ -60,7 +60,11 @@ $ sudo just install /usr     # the prefix is positional
 
 The prefix must be a non-empty absolute path built from letters, digits
 and the characters `/ . _ + -`, and it must not resolve to `/` or start
-with `//`; the recipes reject anything else with an error before
+with `//`. Unless the prefix is literally `/usr`, the recipes reject
+prefix-derived destination directories that resolve to `/usr/bin` or
+inside it, including through symlinks. A missing path component inside
+`/usr/bin` is also rejected even if a later `..` cancels it. They reject
+invalid prefixes before
 touching the system. The prefix is interpolated into shell code, a sed
 replacement and the unit's `ExecStart` line, so whitespace
 (`wire log`), metacharacters (`a&b`), an empty value or a relative path
@@ -136,7 +140,7 @@ live configuration.
 ### Debian package
 
 The Debian package ships the executable to `/usr/bin/wirelogd`, the unit
-to `/lib/systemd/system/wirelogd.service`, the manual page to
+to `/usr/lib/systemd/system/wirelogd.service`, the manual page to
 `/usr/share/man/man1/wirelogd.1` and the sample configuration to
 `/usr/share/wirelogd/config.json`. The post-install script creates the
 `wirelogd` system account and its group, adopting a pre-existing account

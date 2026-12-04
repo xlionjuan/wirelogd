@@ -37,3 +37,39 @@ if [ "$resolved_prefix" = / ]; then
   echo "error: invalid prefix '$prefix': resolves to /" >&2
   exit 1
 fi
+# Only the literal /usr opts into distribution-managed /usr/bin.
+# Check each prefix-derived directory touched by install or uninstall,
+# including ancestors that uninstall may remove and existing symlinks.
+if [ "$prefix" != /usr ]; then
+  system_bin=$(realpath -m -- /usr/bin)
+  for destination in "$prefix" "$prefix/bin" "$prefix/share" \
+    "$prefix/share/man" "$prefix/share/man/man1" "$prefix/share/wirelogd"; do
+    resolved=$(realpath -m -- "$destination")
+    case "$resolved" in
+      "$system_bin"|"$system_bin"/*)
+        echo "error: invalid prefix '$prefix': destination resolves within /usr/bin; pass /usr explicitly" >&2
+        exit 1
+        ;;
+    esac
+  done
+  # install -d creates missing components even if a later .. cancels them.
+  remaining=${prefix#/}
+  traversed=
+  while [ -n "$remaining" ]; do
+    component=${remaining%%/*}
+    traversed=$traversed/$component
+    resolved=$(realpath -m -- "$traversed")
+    case "$resolved" in
+      "$system_bin"|"$system_bin"/*)
+        if [ ! -d "$traversed" ]; then
+          echo "error: invalid prefix '$prefix': missing path component within /usr/bin; pass /usr explicitly" >&2
+          exit 1
+        fi
+        ;;
+    esac
+    case "$remaining" in
+      */*) remaining=${remaining#*/} ;;
+      *) remaining= ;;
+    esac
+  done
+fi

@@ -279,8 +279,7 @@ install prefix=prefix:
     # Do not replace the executable or unit until configuration validation
     # and publication have succeeded.
     # Prepare the executable privately before the late configuration check.
-    # Use install again for the final destination so its existing file and
-    # symlink behavior stays the same as a direct source installation.
+    # Treat final destinations as files, never as target directories.
     if [ ! -d "$prefix/bin" ]; then
         install -d -m 0755 "$prefix/bin"
     fi
@@ -289,8 +288,8 @@ install prefix=prefix:
     trap 'rm -f -- "$binary_tmp"; rmdir -- "$binary_work" 2>/dev/null || true' 0
     chmod 00700 -- "$binary_work"
     install -Dm755 {{ binary }} "$binary_tmp"
-    install -Dm644 man/wirelogd.1 "$prefix/share/man/man1/wirelogd.1"
-    install -Dm644 contrib/config.json "$prefix/share/wirelogd/config.json"
+    install -D -T -m 0644 man/wirelogd.1 "$prefix/share/man/man1/wirelogd.1"
+    install -D -T -m 0644 contrib/config.json "$prefix/share/wirelogd/config.json"
     # The old unit may still read the legacy file. Recheck immediately
     # before changing it, including edits made during artifact installs.
     source_ready=/etc/wirelogd/.wirelogd-source-publish-v1
@@ -305,7 +304,7 @@ install prefix=prefix:
             exit 1
         fi
     fi
-    install -Dm755 "$binary_tmp" "$prefix/bin/{{ binary }}"
+    install -D -T -m 0755 "$binary_tmp" "$prefix/bin/{{ binary }}"
     rm -- "$binary_tmp"
     rmdir -- "$binary_work"
     trap - 0

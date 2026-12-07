@@ -76,8 +76,10 @@ verify: mod-tidy deps fmt-check vet lint build test vulncheck
 clean:
     rm -f {{ binary }}
 
-# Install the built executable, manual page, sample configuration and
-# systemd unit under the given prefix. The prefix is positional:
+# Install the built executable, manual page and sample configuration
+# under the given prefix; the systemd unit always goes to
+# /etc/systemd/system/wirelogd.service, independently of the prefix.
+# The prefix is positional:
 # `just install` uses /usr/local, `just install /usr` installs elsewhere.
 # The recipe references the existing build artifact: run `just build`
 # first, then run this recipe as root when the target paths need it
@@ -375,10 +377,11 @@ uninstall prefix=prefix:
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl disable --now wirelogd.service >/dev/null 2>&1 || true
     fi
-    # The unit file is a plain file installed by `install`: remove it
-    # whether or not a manager is running. rm needs no manager, and
-    # leaving the unit behind would keep a stale service definition on
-    # systems without one.
+    # The unit file ends up as a plain regular file (the install recipe
+    # stages it privately and places it with mv -fT): remove it whether
+    # or not a manager is running. rm needs no manager, and leaving the
+    # unit behind would keep a stale service definition on systems
+    # without one.
     rm -f /etc/systemd/system/wirelogd.service
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl daemon-reload

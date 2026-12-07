@@ -22,24 +22,56 @@ check() {
   esac
   cp justfile "$work/protected/$name"
   ln -s "$work/protected" "$destination"
+  bad=0
   status=0
   eval "$command" || status=$?
-  if [ "$status" -ne 0 ] || ! cmp -s justfile "$work/protected/$name" || [ -L "$destination" ] || [ ! -f "$destination" ]; then
-    printf 'FAIL directory symlink %s: command exit %s or protected file changed\n' "$name" "$status" >&2
-    failed=1
-  else
+  if [ "$status" -ne 0 ]; then
+    printf 'FAIL directory symlink %s: command exit %s\n' "$name" "$status" >&2
+    bad=1
+  fi
+  if ! cmp -s justfile "$work/protected/$name"; then
+    printf 'FAIL directory symlink %s: protected file %s changed\n' "$name" "$work/protected/$name" >&2
+    bad=1
+  fi
+  if [ -L "$destination" ]; then
+    printf 'FAIL directory symlink %s: %s is still a symlink\n' "$name" "$destination" >&2
+    bad=1
+  fi
+  if [ ! -f "$destination" ]; then
+    printf 'FAIL directory symlink %s: %s is missing or not a regular file\n' "$name" "$destination" >&2
+    bad=1
+  fi
+  if [ "$bad" -eq 0 ]; then
     printf 'PASS directory symlink %s replaced without entering target\n' "$name"
+  else
+    failed=1
   fi
   rm -f "$destination"
   cp justfile "$work/protected/$name"
   ln -s "$work/protected/$name" "$destination"
+  bad=0
   status=0
   eval "$command" || status=$?
-  if [ "$status" -ne 0 ] || ! cmp -s justfile "$work/protected/$name" || [ -L "$destination" ] || [ ! -f "$destination" ]; then
-    printf 'FAIL file symlink %s: command exit %s or protected file changed\n' "$name" "$status" >&2
-    failed=1
-  else
+  if [ "$status" -ne 0 ]; then
+    printf 'FAIL file symlink %s: command exit %s\n' "$name" "$status" >&2
+    bad=1
+  fi
+  if ! cmp -s justfile "$work/protected/$name"; then
+    printf 'FAIL file symlink %s: protected file %s changed\n' "$name" "$work/protected/$name" >&2
+    bad=1
+  fi
+  if [ -L "$destination" ]; then
+    printf 'FAIL file symlink %s: %s is still a symlink\n' "$name" "$destination" >&2
+    bad=1
+  fi
+  if [ ! -f "$destination" ]; then
+    printf 'FAIL file symlink %s: %s is missing or not a regular file\n' "$name" "$destination" >&2
+    bad=1
+  fi
+  if [ "$bad" -eq 0 ]; then
     printf 'PASS file symlink %s replaced without changing target\n' "$name"
+  else
+    failed=1
   fi
   rm -f "$destination"
 }

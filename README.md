@@ -221,7 +221,7 @@ live configuration.
 ### Debian package
 
 The Debian package ships the executable to `/usr/bin/wirelogd`, the unit
-to `/lib/systemd/system/wirelogd.service`, the manual page to
+to `/usr/lib/systemd/system/wirelogd.service`, the manual page to
 `/usr/share/man/man1/wirelogd.1` and the sample configuration to
 `/usr/share/wirelogd/config.json` (#29). The post-install script creates the
 `wirelogd` system account and its group, adopting a pre-existing account

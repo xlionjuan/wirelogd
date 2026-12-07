@@ -176,16 +176,9 @@ func utcOptional(t time.Time) *time.Time {
 // JSON object per line and nothing else. It is separate from the slog
 // handler, so event records never gain log scaffolding and general log
 // lines never gain event fields. It never logs: a write failure is
-// returned so the caller owns reporting it once.
-//
-// The writer tracks the stream's line boundary by the bytes each
-// write actually accepts (docs/audit-events.md, Write failures): a
-// failed write may have taken part of a record, leaving an
-// unterminated prefix that a best-effort standalone newline patches
-// into one bad line a consumer can skip. When that patch fails too,
-// the writer is degraded: no record is sent — each attempt returns a
-// failure for the caller to report — until a boundary write succeeds
-// again, so a record is never glued onto a broken half line.
+// returned so the caller owns reporting it once. How the stream's line
+// boundary survives failed writes is documented on writeLine and the
+// degraded field (docs/audit-events.md, Write failures).
 type eventWriter struct {
 	w io.Writer
 	// degraded is set while the stream may hold an unterminated
@@ -233,11 +226,6 @@ func (ew *eventWriter) writeLine(record any) error {
 		return fmt.Errorf("marshal audit event: %w", err)
 	}
 	if ew.degraded {
-		// The stream may still hold an unterminated fragment from
-		// the failed write that degraded this writer. Only a write
-		// that succeeds here restores the boundary this record —
-		// the next complete one — needs to start on a line of its
-		// own; another failure keeps holding records back.
 		if _, err := ew.w.Write([]byte{'\n'}); err != nil {
 			return fmt.Errorf("write audit event: %w", err)
 		}
@@ -246,19 +234,13 @@ func (ew *eventWriter) writeLine(record any) error {
 	n, err := ew.w.Write(append(line, '\n'))
 	if err != nil {
 		// The reported error is the record write's own; the
-		// boundary bookkeeping only decides what the stream looks
-		// like afterwards.
+		// boundary bookkeeping below only decides what the stream
+		// looks like afterwards.
 		if n > 0 && n < len(line)+1 {
-			// A nonzero partial write left an unterminated prefix on
-			// the stream: patch it into one standalone bad line. If
-			// the patch fails too, hold back later records until a
-			// boundary write succeeds.
 			if _, err := ew.w.Write([]byte{'\n'}); err != nil {
 				ew.degraded = true
 			}
 		}
-		// A zero-byte failure wrote nothing: the stream keeps its
-		// boundary, so no patch — and no blank line — is needed.
 		return fmt.Errorf("write audit event: %w", err)
 	}
 	return nil

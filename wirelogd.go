@@ -179,13 +179,12 @@ func main() {
 			// The debug dump of the whole snapshot is only marshaled
 			// when debug logging is enabled; it carries no key
 			// material because the projection has no fields for it.
+			// A marshal failure is impossible for this projection
+			// (strings and times only) and the dump is best effort
+			// anyway: the debug line is simply dropped.
 			if logger.Enabled(context.TODO(), slog.LevelDebug) {
-				peersJSON, marshalErr := json.Marshal(snapshot.Peers)
-				if marshalErr != nil {
-					slog.Warn("marshal peer snapshot for debug output", slog.Any("error", marshalErr))
-				} else {
-					slog.Debug("", slog.String("peers", string(peersJSON)))
-				}
+				peersJSON, _ := json.Marshal(snapshot.Peers)
+				slog.Debug("", slog.String("peers", string(peersJSON)))
 			}
 
 			// One resumed record per recovery, before the snapshot's

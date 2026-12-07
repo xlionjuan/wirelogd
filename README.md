@@ -110,26 +110,20 @@ the log destination (#24).
 
 The full flag reference:
 
-```
-# ./wirelogd -h
-Usage of ./wirelogd:
-  -config string
-        path to JSON configuration file
-  -debug
-        enable debug logging
-  -log-destination string
-        logging destination, could be "stdout", "syslog" or a file path (default "stdout")
-  -log-format string
-        logging format, could be "json" or "text" (default "json")
-  -refresh int
-        refresh interval in seconds (default 5s)
-  -timeout int
-        handshake suppression threshold in seconds (default 300s)
-  -version
-        show version
-```
+- `-config` — path to JSON configuration file
+- `-debug` — enable debug logging
+- `-log-destination` — logging destination, could be "stdout", "syslog" or a file path
+- `-log-format` — logging format, could be "json" or "text"
+- `-refresh` — refresh interval in seconds, default 5
+- `-timeout` — handshake suppression threshold in seconds, default 300
+- `-version` — show version
 
-With the packaged unit's sandboxing in mind for `-log-destination`:
+These are the documented flags and their first-release defaults, not a
+capture of `-h` output: the flag package prints its own help listing,
+whose exact layout and default rendering follow the first-release flag
+registration (#24).
+
+With the packaged unit's sandboxing in mind for `-log-destination` (#26):
 `ProtectSystem=full` makes `/usr`, `/boot` and `/etc` read-only,
 `PrivateTmp=yes` redirects `/tmp` and `/var/tmp` to per-service
 directories, and `ProtectHome=yes` hides `/home`, `/root` and
@@ -144,7 +138,7 @@ service.
 
 ### Sources
 
-Build the binary first, then run the install recipe as root:
+Build the binary first, then run the install recipe as root (#26):
 
 ```
 $ just build
@@ -155,7 +149,7 @@ $ sudo just install /opt/wl  # the prefix is positional
 The prefix must be a non-empty absolute path built from letters, digits
 and the characters `/ . _ + -`, and it must not be `/` itself or start
 with `//`; the recipes reject anything else with an error before
-touching the system. The prefix is interpolated into shell code, a sed
+touching the system (#26). The prefix is interpolated into shell code, a sed
 replacement and the unit's `ExecStart` line, so whitespace
 (`wire log`), metacharacters (`a&b`), an empty value or a relative path
 would otherwise corrupt the installation or produce a unit systemd
@@ -182,7 +176,7 @@ The recipe installs the built executable, the manual page, the sample
 configuration and the systemd unit, creates the `wirelogd` system
 account when missing (adopting a pre-existing `wirelogd` account or
 group of the same name), bootstraps the live configuration, and, when
-systemd runs as PID 1, enables and starts the service:
+systemd runs as PID 1, enables and starts the service (#26):
 
 | Artifact | Path (default prefix) |
 | --- | --- |
@@ -200,7 +194,7 @@ running service, so the old executable keeps running until you run
 `systemctl restart wirelogd` (the verification doc records the
 `MainPID` procedure that proves the switch).
 
-The live configuration is `/etc/wirelogd/wirelogd.json`. It is created
+The live configuration is `/etc/wirelogd/wirelogd.json` (#26). It is created
 only when absent — a dangling symlink in its place counts as present
 and is never replaced — and never overwritten, so re-installing or
 upgrading preserves local configuration. An installation made with the
@@ -212,7 +206,7 @@ existing `/etc/wirelogd` directory is left untouched. The sample
 itself is refreshed on re-install, so new defaults stay visible.
 
 `just uninstall` removes the installed files, including the unit
-file — with or without a running systemd manager. Stopping and
+file — with or without a running systemd manager (#26). Stopping and
 disabling the service is attempted only when systemd runs as PID 1.
 Without a manager, a wants symlink left by an earlier enable may remain
 under `/etc/systemd/system/multi-user.target.wants/`. Even if it points
@@ -229,12 +223,12 @@ live configuration.
 The Debian package ships the executable to `/usr/bin/wirelogd`, the unit
 to `/lib/systemd/system/wirelogd.service`, the manual page to
 `/usr/share/man/man1/wirelogd.1` and the sample configuration to
-`/usr/share/wirelogd/config.json`. The post-install script creates the
+`/usr/share/wirelogd/config.json` (#29). The post-install script creates the
 `wirelogd` system account and its group, adopting a pre-existing account
 or group of the same name instead of failing, and bootstraps
-`/etc/wirelogd/wirelogd.json` from the sample on first install.
+`/etc/wirelogd/wirelogd.json` from the sample on first install (#26).
 
-On first install the unit is enabled through `deb-systemd-helper`: it
+On first install the unit is enabled through `deb-systemd-helper` (#26): it
 applies the preset policy when a `systemctl` is available (without one
 it enables unconditionally), records its state and runs even without a
 systemd manager. The service is started through `deb-systemd-invoke`,
@@ -244,7 +238,7 @@ denies the start by design).
 
 Upgrades from the old layout — whose live configuration lived in
 `/etc/wirelogd/config.json` as a regular package file — migrate that
-file to `/etc/wirelogd/wirelogd.json`: the preinst stages the old file — with
+file to `/etc/wirelogd/wirelogd.json` (#26): the preinst stages the old file — with
 its directory metadata — as a private archive under
 `/var/lib/.wirelogd-config-migration-v1` while the old file still
 exists (the unpack of the new version deletes the old path, with no
@@ -257,7 +251,7 @@ the meantime; an administrator-provided live file always wins. The
 packaged sample under `/usr/share` refreshes on every upgrade; the
 live configuration is never touched again.
 
-An upgrade never re-applies the preset policy: the enable state the
+An upgrade never re-applies the preset policy (#26): the enable state the
 administrator left on disk — the unit's wants symlink — is kept exactly
 as-is and only registered with `deb-systemd-helper update-state`, so
 later helper invocations honour the disk state instead of the preset
@@ -272,13 +266,13 @@ tolerate failures of the reload, state-registration and restart steps
 running state through the journal after upgrading.
 
 Neither installation path requires `/etc/wireguard`, `setfacl` or a
-sudoers rule: the daemon queries the kernel over Netlink as the dedicated
+sudoers rule (#26): the daemon queries the kernel over Netlink as the dedicated
 `wirelogd` account, and the unit grants it exactly `CAP_NET_ADMIN` through
 ambient capabilities.
 
 > **Never set `NLDEBUG` for a production service:** it can leak WireGuard
 > key material to stderr. The shipped unit removes it with
-> `UnsetEnvironment=NLDEBUG`; a process outside that unit or a unit copy
+> `UnsetEnvironment=NLDEBUG` (#26); a process outside that unit or a unit copy
 > without the directive has no such protection. See [Security notes](#security-notes).
 
 ## Configuration
@@ -308,11 +302,11 @@ Configuration precedence is, by lowest (most easily overridden) to highest
 - configuration file
 - command-line arguments passed explicitly
 
-A configuration file that cannot be read or parsed is a startup error, and
-an invalid or overflowing duration produces a clear startup error (#24):
-the refresh interval must be at least 1 second, and neither the interval
-nor the suppression threshold may overflow the conversion to nanoseconds —
-both are rejected before the daemon starts monitoring.
+A configuration file that cannot be read or parsed is a startup error.
+Once #24 is integrated, an invalid or overflowing duration produces a
+clear startup error before the daemon starts monitoring: the refresh
+interval must be at least 1 second, and neither the interval nor the
+suppression threshold may overflow the conversion to nanoseconds.
 
 ## Output and destinations
 
@@ -359,7 +353,7 @@ collection strategy are covered in the destinations and modes notes
 Wirelogd audits Linux kernel WireGuard interfaces in the daemon's network
 namespace — one namespace per daemon. Devices that wgctrl-go reports as
 userspace or unknown implementations are skipped. Release builds target
-Linux `amd64` and `arm64`.
+Linux `amd64` and `arm64` (#29).
 
 ## Development
 

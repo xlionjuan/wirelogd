@@ -84,16 +84,16 @@ the file keep their built-in defaults: debug (false), log_destination
 ("stdout"), log_format ("json"), refresh (5) and timeout (300).
 Hard-coded defaults are overridden by the configuration file, and
 explicitly passed flags override the file. A configuration file that
-cannot be read or parsed is a startup error, and an invalid or
-overflowing duration produces a startup error before monitoring starts:
-the refresh interval must be at least 1 second, and neither the
-interval nor the suppression threshold may overflow the conversion to
-nanoseconds.
+cannot be read or parsed is a startup error. Once #24 is integrated, an
+invalid or overflowing duration produces a startup error before
+monitoring starts: the refresh interval must be at least 1 second, and
+neither the interval nor the suppression threshold may overflow the
+conversion to nanoseconds.
 
 .SH FILES
 .PP
 /etc/wirelogd/wirelogd.json
-live configuration file read by the shipped systemd unit. Created only
+live configuration file read by the shipped systemd unit (#26). Created only
 when absent and never overwritten, so re-installing or upgrading
 preserves it; an installation from the old layout, whose live
 configuration was /etc/wirelogd/config.json, has that file copied to the
@@ -103,9 +103,9 @@ before unpack removes the old path
 
 .PP
 /usr/share/wirelogd/config.json
-sample configuration the Debian package ships, from contrib/config.json
+sample configuration the Debian package ships (#29), from contrib/config.json
 in the wirelogd source; dpkg refreshes it on upgrades, and it bootstraps
-the live configuration on first install when no live file exists
+the live configuration on first install when no live file exists (#26)
 
 .SH SIGNALS
 .PP
@@ -131,8 +131,8 @@ dumps. WireGuard device dumps can carry the interface private key
 and peer preshared keys, so the output is secret-bearing: keep it
 access-restricted, destroy it, and do not forward it to the journal or a
 log shipper. The shipped unit removes NLDEBUG from the service
-environment with UnsetEnvironment=NLDEBUG; a process started outside
-that unit gets no such guarantee.
+environment with UnsetEnvironment=NLDEBUG (#26); a process started
+outside that unit gets no such guarantee.
 
 .SH SYSTEMD
 .PP
@@ -140,7 +140,7 @@ The shipped unit runs the daemon as a dedicated wirelogd account granted
 CAP_NET_ADMIN, the Linux kernel query permission, with
 ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/wirelogd.json (a source
 install renders the chosen prefix into ExecStart), and it removes NLDEBUG
-from the service environment with UnsetEnvironment=NLDEBUG. The daemon's
+from the service environment with UnsetEnvironment=NLDEBUG (#26). The daemon's
 stdout JSON Lines arrive in the journal; journalctl -u wirelogd.service
 -f -o cat prints each journal message on a line. Journald's LineMax=
 (default 48 KiB) can split a long stdout record across messages; skipping

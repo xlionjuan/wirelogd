@@ -12,6 +12,31 @@ import (
 	"testing"
 )
 
+// e2eKnownUnshareMessage reports whether a failed unshare invocation is
+// a known environment limitation: the process ran, exited 1 — the
+// status every namespace-creation denial carries — and its C-locale
+// message matches one of the permission-family patterns the kernel
+// reports for namespace creation. Anything else (another exit code, a
+// different diagnostic) is unexpected and must FAIL.
+func e2eKnownUnshareMessage(exitCode int, message string) bool {
+	if exitCode != 1 {
+		return false
+	}
+	for _, suffix := range []string{
+		": unshare failed: Operation not permitted",
+		": unshare failed: Permission denied",
+		": unshare failed: No space left on device",
+		": write failed /proc/self/uid_map: Operation not permitted",
+		": write failed /proc/self/uid_map: Permission denied",
+		": write failed /proc/self/setgroups: Permission denied",
+	} {
+		if strings.HasSuffix(message, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 // e2eSocketNamespaceProbe distinguishes an unavailable prerequisite from an
 // unexpected launcher failure. A successful probe is not the regression test.
 func e2eSocketNamespaceProbe(binary string) (bool, error) {
@@ -30,19 +55,8 @@ func e2eSocketNamespaceProbe(binary string) (bool, error) {
 	}
 	var exitErr *exec.ExitError
 	message := strings.TrimSpace(string(out))
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		for _, suffix := range []string{
-			": unshare failed: Operation not permitted",
-			": unshare failed: Permission denied",
-			": unshare failed: No space left on device",
-			": write failed /proc/self/uid_map: Operation not permitted",
-			": write failed /proc/self/uid_map: Permission denied",
-			": write failed /proc/self/setgroups: Permission denied",
-		} {
-			if strings.HasSuffix(message, suffix) {
-				return false, nil
-			}
-		}
+	if errors.As(err, &exitErr) && e2eKnownUnshareMessage(exitErr.ExitCode(), message) {
+		return false, nil
 	}
 	return false, fmt.Errorf("user/network/mount namespace probe failed: %w: %s", err, message)
 }
@@ -60,7 +74,10 @@ func TestE2ESocketNamespaceProbeClassification(t *testing.T) {
 		{"wrong-exit-code", "echo 'unshare: unshare failed: Operation not permitted' >&2; exit 42", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "unshare")
+			// The stub is executed directly, so it must live in a
+			// directory that can execute binaries even with a noexec
+			// caller TMPDIR.
+			path := filepath.Join(e2eExecutableTempDir(t), "unshare")
 			if err := os.WriteFile(path, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}

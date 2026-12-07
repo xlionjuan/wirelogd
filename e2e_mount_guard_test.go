@@ -15,6 +15,42 @@ import (
 	"time"
 )
 
+// unescapeMountInfo decodes the octal escapes the kernel uses in
+// mountinfo path fields: \\040 (space), \\011 (tab), \\012 (newline) and
+// \\134 (backslash). A literal backslash is itself escaped as \\134, so
+// decoding walks the string left to right.
+func unescapeMountInfo(field string) string {
+	if !strings.Contains(field, "\\") {
+		return field
+	}
+	var b strings.Builder
+	for i := 0; i < len(field); {
+		if field[i] == '\\' && i+3 < len(field) {
+			switch field[i+1 : i+4] {
+			case "040":
+				b.WriteByte(' ')
+				i += 4
+				continue
+			case "011":
+				b.WriteByte('\t')
+				i += 4
+				continue
+			case "012":
+				b.WriteByte('\n')
+				i += 4
+				continue
+			case "134":
+				b.WriteByte('\\')
+				i += 4
+				continue
+			}
+		}
+		b.WriteByte(field[i])
+		i++
+	}
+	return b.String()
+}
+
 // e2eCheckWireGuardHandoff checks the literal wgctrl path. The trusted
 // runner and daemon must not create or join another mount namespace.
 func e2eCheckWireGuardHandoff() error {
@@ -112,7 +148,10 @@ func e2eCheckFixtureHandoff(target, mountpoint string) error {
 		if len(left) < 6 || len(right) < 2 || left[0] != mountID {
 			continue
 		}
-		if left[4] != mountpoint || !strings.Contains(","+left[5]+",", ",ro,") || right[0] != "tmpfs" {
+		// The kernel escapes spaces, tabs, newlines and backslashes in
+		// mountinfo path fields; the expected mountpoint is raw, so the
+		// comparison must decode the escaped form first (review).
+		if unescapeMountInfo(left[4]) != mountpoint || !strings.Contains(","+left[5]+",", ",ro,") || right[0] != "tmpfs" {
 			return fmt.Errorf("fixture mount identity or options mismatch")
 		}
 		for _, option := range left[6:] {
@@ -132,12 +171,18 @@ func e2eCheckFixtureHandoff(target, mountpoint string) error {
 const e2eFixtureInvocationTimeout = 3 * time.Minute
 
 // e2eRunWithTimeout runs cmd with the fixture invocation timeout and
-// returns its combined output; a timeout kills the process and surfaces
-// the timeout to the caller for classification.
+// returns its combined output; a timeout kills the whole process group
+// and surfaces the timeout to the caller for classification.
 func e2eRunWithTimeout(t *testing.T, timeout time.Duration, cmd *exec.Cmd) (string, error) {
 	t.Helper()
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
+	// A fixture launcher that spawns descendants must lose the whole
+	// tree on the kill path: a surviving descendant keeps holding
+	// whatever namespaces and mounts the launcher created (issue #27).
+	// The dedicated process group makes the group-wide kill below reach
+	// every descendant, not just the direct child.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// On the kill path a grandchild that inherits the output pipe
 	// would otherwise keep cmd.Wait blocked past the invocation bound
 	// (up to the suite's 30-minute ceiling); WaitDelay bounds the
@@ -152,7 +197,9 @@ func e2eRunWithTimeout(t *testing.T, timeout time.Duration, cmd *exec.Cmd) (stri
 	case err := <-waited:
 		return out.String(), err
 	case <-time.After(timeout):
-		_ = cmd.Process.Kill()
+		// Kill the group, not just the direct child: the negative pid
+		// targets every process in the launcher's dedicated group.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		waitErr := <-waited
 		return out.String(), fmt.Errorf("the fixture invocation exceeded %s and was killed (exit status: %v)", timeout, waitErr)
 	}
@@ -178,6 +225,30 @@ func TestE2EFixtureInvocationTimeout(t *testing.T) {
 	if !strings.Contains(err.Error(), "invocation exceeded") {
 		t.Fatalf("the timeout error must say the invocation exceeded the limit, got %v", err)
 	}
+
+	t.Run("the timeout kills the whole fixture process tree", func(t *testing.T) {
+		// A descendant that survives the kill keeps holding whatever
+		// namespaces and mounts the fixture launcher created (issue
+		// #27): the timeout must clean up the whole process tree.
+		marker := filepath.Join(t.TempDir(), "descendant-marker")
+		script := fmt.Sprintf("( sleep 1; touch %q ) & wait", marker)
+		cmd := exec.Command("bash", "-c", script)
+		start := time.Now()
+		out, err := e2eRunWithTimeout(t, 300*time.Millisecond, cmd)
+		elapsed := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "invocation exceeded") {
+			t.Fatalf("a hanging fixture invocation with a descendant must fail: out=%s err=%v", out, err)
+		}
+		if elapsed >= 900*time.Millisecond {
+			t.Fatalf("the timeout returned only after the descendant exited (%s): the kill did not reach the process tree", elapsed)
+		}
+		// Give the descendant its full lifetime: a process-group kill
+		// must have prevented the marker file from ever being created.
+		time.Sleep(1500 * time.Millisecond)
+		if _, serr := os.Stat(marker); serr == nil {
+			t.Fatalf("a descendant survived the fixture timeout kill and created %s", marker)
+		}
+	})
 }
 
 func TestE2ERejectInvalidMountDescriptor(t *testing.T) {
@@ -248,6 +319,23 @@ func TestE2EMountFixtureHandoff(t *testing.T) {
 		}
 		return
 	}
+	t.Run("mountinfo path escapes decode to raw paths", func(t *testing.T) {
+		// The guard compares mountinfo mount-point fields against the
+		// raw fixture path: the kernel's octal escapes must decode back
+		// to the original bytes (review).
+		for _, tc := range []struct{ escaped, want string }{
+			{"/run/wireguard", "/run/wireguard"},
+			{"/var/tmp/spaced\\040path/wirelogd-45-handoff-fixture.0/target", "/var/tmp/spaced path/wirelogd-45-handoff-fixture.0/target"},
+			{"/tab\\011separated", "/tab	separated"},
+			{"/new\\012line", "/new\nline"},
+			{"/back\\134slash", "/back\\slash"},
+			{"/plain\\056escape", "/plain\\056escape"},
+		} {
+			if got := unescapeMountInfo(tc.escaped); got != tc.want {
+				t.Fatalf("unescapeMountInfo(%q) = %q, want %q", tc.escaped, got, tc.want)
+			}
+		}
+	})
 	// Both production layouts must run wherever the suite runs —
 	// including inside the runner's namespace, where the suite process is
 	// root in its user namespace and a nested user namespace is
@@ -261,9 +349,38 @@ func TestE2EMountFixtureHandoff(t *testing.T) {
 // /var/run/wireguard layout the daemon's production socket path uses.
 func runMountFixtureLayout(t *testing.T, runLayout bool) {
 	t.Helper()
+	// The nested user/network/mount namespace the fixture runs in is a
+	// known environment limitation on some hosts. The probe classifies
+	// it the same way the socket-isolation regression does: a
+	// permission-family failure (or a missing unshare) is an UNMET
+	// skip, an unexpected probe failure is a FAIL — and only an
+	// available namespace reaches the fixture invocation, whose own
+	// failure then always FAILs.
+	available, err := e2eSocketNamespaceProbe("unshare")
+	if err != nil {
+		t.Fatalf("the mount fixture namespace probe failed unexpectedly: %v", err)
+	}
+	if !available {
+		e2eSkipUnmet(t, "nested user/network/mount namespace unavailable; the mount fixture was not verified")
+	}
 	// The fixture tree honors TMPDIR: the helper validates the target
-	// against E2E_FIXTURE_ROOT, which defaults to /tmp.
-	base, err := os.MkdirTemp("", "wirelogd-45-handoff-fixture.")
+	// against E2E_FIXTURE_ROOT, which defaults to /tmp. The path carries
+	// a space on purpose: the kernel escapes spaces in mountinfo
+	// mount-point fields, so the guard must compare the unescaped form
+	// (review).
+	holder, err := os.MkdirTemp("", "w45-holder.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(holder) })
+	spaced := filepath.Join(holder, "spaced path")
+	if err := os.Mkdir(spaced, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The names stay short: the fixture path must keep the unix socket
+	// paths (host.sock) under the 108-byte sun_path limit, so the space
+	// comes from the fixed "spaced path" component, not longer names.
+	base, err := os.MkdirTemp(spaced, "w45-fixture.")
 	if err != nil {
 		t.Fatal(err)
 	}

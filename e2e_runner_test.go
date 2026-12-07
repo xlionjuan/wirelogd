@@ -11,14 +11,22 @@
 // classification:
 //
 //   - a passing privileged run is green only when every required test
-//     result is present; a missing result is a FAIL, never a silent
-//     green (each omission is checked individually);
+//     result appears as a real result line (anchored, with the package
+//     "ok" line present); a missing result is a FAIL, never a silent
+//     green (each omission is checked individually), and only results
+//     excused by an UNMET-PREREQUISITE skip turn the run into an UNMET;
+//   - the controlled-only fallback verifies the controlled result
+//     actually ran and passed before reporting UNMET;
 //   - a failing suite keeps its own exit code under an explicit FAIL;
 //   - a passing run that reports UNMET PREREQUISITE exits 77;
 //   - namespace-probe failures are classified: a known
 //     permission-family failure (or a missing unshare) is an unmet
 //     prerequisite that falls through to the controlled-only fallback,
-//     while an unexpected failure is a FAIL with the original exit code;
+//     while an unexpected failure — including a probe process that ran
+//     and exited 127 with its own diagnostic — is a FAIL with the
+//     original exit code;
+//   - the work root never sits under /run or /var, and the executable
+//     probe is created inside a private mktemp -d directory;
 //   - the nested re-exec honors an executable TMPDIR and falls back when
 //     the configured one cannot execute binaries;
 //   - reading the captured report preserves the read error's status.
@@ -119,6 +127,12 @@ if [ "$last" = "true" ]; then
         unknown)
             echo 'unshare: helper crashed unexpectedly' >&2
             exit 1 ;;
+        diag127)
+            # The probe process itself started, printed its own
+            # diagnostic and exited 127 — distinguishable from the
+            # shell's exec failure, which carries different wording.
+            echo 'unshare: probe subcommand failed unexpectedly' >&2
+            exit 127 ;;
         exit42) exit 42 ;;
         *)
             echo "stub unshare: unknown probe mode $E2E_FAKE_UNSHARE_PROBE" >&2
@@ -194,6 +208,16 @@ fi
 exec "$E2E_FAKE_REAL_TEE" "$@"
 `
 
+const stubMktempScript = `#!/bin/bash
+# Fake mktemp: logs every invocation, then delegates to the real mktemp
+# resolved at setup time. The log is how the tests observe which
+# temporary paths the runner creates and where.
+if [ -n "${E2E_FAKE_MKTEMP_LOG:-}" ]; then
+    printf '%s\n' "$*" >> "$E2E_FAKE_MKTEMP_LOG"
+fi
+exec "${E2E_FAKE_REAL_MKTEMP:?no real mktemp configured}" "$@"
+`
+
 // runnerCase configures one hermetic runner invocation.
 type runnerCase struct {
 	// canned is the go-test output the fake suite prints.
@@ -213,6 +237,9 @@ type runnerCase struct {
 	teeRM bool
 	// smoke passes --kernel-smoke.
 	smoke bool
+	// tmpDir overrides the TMPDIR handed to the runner (default: a
+	// directory under the case dir).
+	tmpDir string
 }
 
 // runRunnerStubEnv prepares one case directory with the stub
@@ -241,11 +268,19 @@ func runRunnerStubEnv(t *testing.T, caseDir string, rc runnerCase) []string {
 		t.Fatalf("locate the real tee: %v", err)
 	}
 
+	// The real mktemp must be resolved before the stub dir masks PATH,
+	// exactly like the real tee.
+	realMktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatalf("locate the real mktemp: %v", err)
+	}
+
 	stubs := map[string]string{
-		"go":   stubGoScript,
-		"sudo": stubSudoScript,
-		"id":   stubIDScript,
-		"tee":  stubTeeScript,
+		"go":     stubGoScript,
+		"sudo":   stubSudoScript,
+		"id":     stubIDScript,
+		"tee":    stubTeeScript,
+		"mktemp": stubMktempScript,
 	}
 	if rc.noUnshare {
 		stubs["unshare"] = stubUnshareMissingScript
@@ -265,6 +300,7 @@ func runRunnerStubEnv(t *testing.T, caseDir string, rc runnerCase) []string {
 		"E2E_FAKE_SUITE_OUTFILE="+outfile,
 		fmt.Sprintf("E2E_FAKE_SUITE_EXIT=%d", rc.suiteExit),
 		"E2E_FAKE_REAL_TEE="+realTee,
+		"E2E_FAKE_REAL_MKTEMP="+realMktemp,
 	)
 	// sudoStatus is the exit status of `sudo -n true`: 0 means
 	// passwordless sudo, any nonzero status means there is none. It is
@@ -289,9 +325,12 @@ func runRunner(t *testing.T, rc runnerCase) (string, int) {
 	caseDir := t.TempDir()
 	env := runRunnerStubEnv(t, caseDir, rc)
 
-	tmpDir := filepath.Join(caseDir, "tmp")
-	if err := os.Mkdir(tmpDir, 0o755); err != nil {
-		t.Fatal(err)
+	tmpDir := rc.tmpDir
+	if tmpDir == "" {
+		tmpDir = filepath.Join(caseDir, "tmp")
+		if err := os.Mkdir(tmpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	args := []string{e2eRunnerScriptPath(t)}
@@ -341,9 +380,10 @@ func e2eRunnerScriptPath(t *testing.T) string {
 }
 
 // suiteOutput renders the canned -test.v output of a complete passing
-// run — every required result, in order, plus the trailing ok line —
-// with the result named omit left out. An empty omit renders every
-// result; no required result name is empty, so "" is a safe sentinel.
+// run — every required result, in order, plus the binary's final PASS
+// package result line — with the result named omit left out. An empty
+// omit renders every result; no required result name is empty, so "" is
+// a safe sentinel.
 func suiteOutput(omit string) string {
 	var b strings.Builder
 	for _, name := range requiredRunnerResults {
@@ -356,7 +396,7 @@ func suiteOutput(omit string) string {
 		}
 		fmt.Fprintf(&b, "--- PASS: %s (600.00s)\n", name)
 	}
-	b.WriteString("ok  	git.sr.ht/~nka/wirelogd	700.000s\n")
+	b.WriteString("PASS\n")
 	return b.String()
 }
 
@@ -371,10 +411,10 @@ func outputMissing(name string) string {
 	return suiteOutput(name)
 }
 
-// controlledOnlyOutput is the canned non-verbose output of a controlled
+// controlledOnlyOutput is the canned verbose output of a controlled
 // suite that passed alone: the runner's fallback classification.
 func controlledOnlyOutput() string {
-	return "--- PASS: TestE2EControlledEdgeCases (0.01s)\nok  	git.sr.ht/~nka/wirelogd	0.100s\n"
+	return "--- PASS: TestE2EControlledEdgeCases (0.01s)\nPASS\n"
 }
 
 func assertReport(t *testing.T, out string, status, wantStatus int, wantLines ...string) {
@@ -420,6 +460,75 @@ func TestE2ERunnerClassification(t *testing.T) {
 		}
 	})
 
+	t.Run("a diagnostic quoting a result is not the result", func(t *testing.T) {
+		// The real run-fixture result line is gone; only a diagnostic
+		// line quoting the result remains. A substring grep would count
+		// it as the result and fake a green run.
+		missing := "    --- PASS: TestE2EMountFixtureHandoff/run-fixture (1.00s)\n"
+		if !strings.Contains(fullSuiteOutput(), missing) {
+			t.Fatalf("the suite output template changed: %q is no longer a result line", missing)
+		}
+		diagnostic := "        e2e_mount_guard_test.go:1: replay diagnostic: --- PASS: TestE2EMountFixtureHandoff/run-fixture (1.00s)\n"
+		out, status := runRunner(t, runnerCase{
+			canned: strings.Replace(fullSuiteOutput(), missing, diagnostic, 1),
+		})
+		assertReport(t, out, status, 1,
+			"E2E REPORT: FAIL",
+			"required test result missing: TestE2EMountFixtureHandoff/run-fixture")
+	})
+
+	t.Run("a missing package result line is a FAIL", func(t *testing.T) {
+		// Without the binary's final PASS line the suite never
+		// completed its package run; result lines alone must not fake a
+		// green run.
+		final := "PASS\n"
+		if !strings.HasSuffix(fullSuiteOutput(), final) {
+			t.Fatalf("the suite output template changed: %q is no longer the package result line", final)
+		}
+		out, status := runRunner(t, runnerCase{
+			canned: strings.TrimSuffix(fullSuiteOutput(), final),
+		})
+		assertReport(t, out, status, 1, "E2E REPORT: FAIL")
+	})
+
+	t.Run("an unrelated missing result is a FAIL even when another test skipped UNMET", func(t *testing.T) {
+		// TestE2ESocketIsolationGuard skipped with the UNMET marker
+		// (excused), but the tmp-fixture result is missing without any
+		// skip: that missing result is a FAIL, never an UNMET.
+		// go test prints the skip message before the result line.
+		skipBlock := "        e2e_socket_guard_test.go:1: UNMET PREREQUISITE: nested namespaces unavailable\n" +
+			"--- SKIP: TestE2ESocketIsolationGuard (0.00s)\n"
+		skipOut := strings.Replace(fullSuiteOutput(),
+			"--- PASS: TestE2ESocketIsolationGuard (600.00s)\n", skipBlock, 1)
+		if skipOut == fullSuiteOutput() {
+			t.Fatalf("the suite output template changed: TestE2ESocketIsolationGuard is no longer a result line")
+		}
+		canned := strings.Replace(skipOut,
+			"    --- PASS: TestE2EMountFixtureHandoff/tmp-fixture (1.00s)\n", "", 1)
+		if canned == skipOut {
+			t.Fatalf("the suite output template changed: TestE2EMountFixtureHandoff/tmp-fixture is no longer a result line")
+		}
+		out, status := runRunner(t, runnerCase{canned: canned})
+		assertReport(t, out, status, 1,
+			"E2E REPORT: FAIL",
+			"required test result missing: TestE2EMountFixtureHandoff/tmp-fixture")
+	})
+
+	t.Run("an excused skip still reports UNMET instead of faking green", func(t *testing.T) {
+		// Only TestE2ESocketIsolationGuard is missing, and it skipped
+		// with the UNMET marker: the run exits 77, never green. go test
+		// prints the skip message before the result line.
+		skipBlock := "        e2e_socket_guard_test.go:1: UNMET PREREQUISITE: nested namespaces unavailable\n" +
+			"--- SKIP: TestE2ESocketIsolationGuard (0.00s)\n"
+		canned := strings.Replace(fullSuiteOutput(),
+			"--- PASS: TestE2ESocketIsolationGuard (600.00s)\n", skipBlock, 1)
+		if canned == fullSuiteOutput() {
+			t.Fatalf("the suite output template changed: TestE2ESocketIsolationGuard is no longer a result line")
+		}
+		out, status := runRunner(t, runnerCase{canned: canned})
+		assertReport(t, out, status, 77, "E2E REPORT: UNMET PREREQUISITE")
+	})
+
 	t.Run("suite failure keeps its exit code under an explicit FAIL", func(t *testing.T) {
 		out, status := runRunner(t, runnerCase{
 			canned:    fullSuiteOutput() + "FAIL: something failed\n",
@@ -435,6 +544,22 @@ func TestE2ERunnerClassification(t *testing.T) {
 				fullSuiteOutput(),
 		})
 		assertReport(t, out, status, 77, "E2E REPORT: UNMET PREREQUISITE")
+	})
+
+	t.Run("fallback without the controlled result is a FAIL, not UNMET", func(t *testing.T) {
+		// A filtered or misbuilt suite can exit 0 without running the
+		// controlled tests ("testing: warning: no tests to run"): the
+		// fallback must verify the controlled result actually passed —
+		// a missing required result is a FAIL, never an UNMET.
+		out, status := runRunner(t, runnerCase{
+			canned:       "testing: warning: no tests to run\nPASS\n",
+			unshareProbe: "denied",
+			sudoStatus:   1,
+		})
+		assertReport(t, out, status, 1, "E2E REPORT: FAIL")
+		if strings.Contains(out, "UNMET PREREQUISITE") {
+			t.Fatalf("a fallback without the controlled result must not classify as UNMET:\n%s", out)
+		}
 	})
 
 	t.Run("known permission probe failure falls through to the controlled-only fallback", func(t *testing.T) {
@@ -455,8 +580,8 @@ func TestE2ERunnerClassification(t *testing.T) {
 		if !strings.Contains(string(data), "TestE2EControlledEdgeCases") {
 			t.Fatalf("the fallback did not run the controlled-only suite, args:\n%s", data)
 		}
-		if strings.Contains(string(data), "-test.v") {
-			t.Fatalf("the controlled-only fallback must not use verbose output, args:\n%s", data)
+		if !strings.Contains(string(data), "-test.v") {
+			t.Fatalf("the controlled-only fallback must use verbose output so the controlled result is verifiable, args:\n%s", data)
 		}
 	})
 
@@ -531,6 +656,25 @@ func TestE2ERunnerClassification(t *testing.T) {
 		assertReport(t, out, status, 42, "E2E REPORT: FAIL")
 	})
 
+	t.Run("a probe that exits 127 with its own diagnostic is a FAIL, not a missing unshare", func(t *testing.T) {
+		// command -v already found the binary: a 127 coming back from
+		// the probe process carries the probe's own diagnostic, so it
+		// is an unexpected failure — the original exit status must be
+		// preserved and the run must not fall through to the fallback
+		// as if unshare were missing.
+		out, status := runRunner(t, runnerCase{
+			canned:       fullSuiteOutput(),
+			unshareProbe: "diag127",
+		})
+		assertReport(t, out, status, 127, "E2E REPORT: FAIL")
+		if strings.Contains(out, "UNMET PREREQUISITE") {
+			t.Fatalf("a probe's own 127 with a diagnostic must not classify as a missing unshare:\n%s", out)
+		}
+		if !strings.Contains(out, "probe subcommand failed unexpectedly") {
+			t.Fatalf("the probe's original diagnostic must be surfaced:\n%s", out)
+		}
+	})
+
 	t.Run("missing unshare falls through to the controlled-only fallback even with passwordless sudo", func(t *testing.T) {
 		arglog := filepath.Join(t.TempDir(), "args.txt")
 		t.Setenv("E2E_FAKE_SUITE_ARGLOG", arglog)
@@ -569,6 +713,7 @@ func TestE2ERunnerClassification(t *testing.T) {
 		} {
 			fmt.Fprintf(&b, "--- PASS: TestE2ERealKernelHandshakeAuditing/%s (2.00s)\n", phase)
 		}
+		b.WriteString("PASS\n")
 		out, status := runRunner(t, runnerCase{canned: b.String(), smoke: true})
 		assertReport(t, out, status, 0, "E2E REPORT: PARTIAL")
 	})
@@ -606,9 +751,137 @@ func TestE2ERunnerClassification(t *testing.T) {
 		assertReport(t, out, status, 2, "E2E REPORT: FAIL — reading the e2e output failed")
 	})
 
+	t.Run("the exec probe is created inside a private mktemp -d directory", func(t *testing.T) {
+		// The runner must not create a predictable probe path directly
+		// in a shared candidate directory: as root, a colliding path
+		// could be opened, chmod'ed, executed or removed before the
+		// probe finishes. The probe lives and dies inside a private
+		// mktemp -d directory created first.
+		logPath := filepath.Join(t.TempDir(), "mktemp.log")
+		t.Setenv("E2E_FAKE_MKTEMP_LOG", logPath)
+		out, status := runRunner(t, runnerCase{canned: fullSuiteOutput()})
+		assertReport(t, out, status, 0, "E2E REPORT: PASS")
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read the mktemp log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		probeIdx, workIdx := -1, -1
+		for i, line := range lines {
+			switch {
+			case strings.Contains(line, "wirelogd-e2e-exec-probe.XXXXXX"):
+				probeIdx = i
+			case strings.Contains(line, "wirelogd-e2e.XXXXXX"):
+				workIdx = i
+			}
+		}
+		if probeIdx < 0 {
+			t.Fatalf("the runner did not create its exec probe inside a private mktemp -d directory; mktemp calls:\n%s", data)
+		}
+		if !strings.HasPrefix(lines[probeIdx], "-d ") {
+			t.Fatalf("the exec probe directory must come from mktemp -d, got %q", lines[probeIdx])
+		}
+		if workIdx < 0 {
+			t.Fatalf("the runner did not create its work directory via mktemp -d; mktemp calls:\n%s", data)
+		}
+		if probeIdx > workIdx {
+			t.Fatalf("the exec probe must be created before the work directory; mktemp calls:\n%s", data)
+		}
+	})
+
+	t.Run("the work root never sits under /run or /var", func(t *testing.T) {
+		// The namespace helper mounts private tmpfs over /run and the
+		// socket-isolation regression mounts over /var inside their
+		// nested layers: a work root under either would vanish exactly
+		// when the nested re-exec needs the test binary.
+		base, err := os.MkdirTemp("/var/tmp", "wirelogd-e2e-f4a.")
+		if err != nil {
+			t.Fatalf("create a /var/tmp case directory: %v", err)
+		}
+		defer func() { _ = os.RemoveAll(base) }()
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		logPath := filepath.Join(t.TempDir(), "mktemp.log")
+		t.Setenv("E2E_FAKE_MKTEMP_LOG", logPath)
+		out, status := runRunner(t, runnerCase{canned: fullSuiteOutput(), tmpDir: tmpDir})
+		assertReport(t, out, status, 0, "E2E REPORT: PASS")
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read the mktemp log: %v", err)
+		}
+		for _, template := range []string{"wirelogd-e2e-exec-probe.XXXXXX", "wirelogd-e2e.XXXXXX"} {
+			seen := false
+			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+				if !strings.Contains(line, template) {
+					continue
+				}
+				seen = true
+				path := strings.TrimPrefix(line, "-d ")
+				if path == "/var" || path == "/run" || strings.HasPrefix(path, "/var/") || strings.HasPrefix(path, "/run/") {
+					t.Fatalf("the runner created %s under /run or /var: %q", template, line)
+				}
+			}
+			if !seen {
+				t.Fatalf("expected an mktemp call for %s, got:\n%s", template, data)
+			}
+		}
+	})
+
+	t.Run("the noexec mount probe classifies unexpected failures", func(t *testing.T) {
+		if os.Getenv("E2E_NOEXEC_PROBE_CHILD") == "1" {
+			// The child runs only the probe against the stubbed unshare
+			// from its PATH, classified the same way the real subtest
+			// does.
+			available, err := e2eMountProbeAvailable(t)
+			if err != nil {
+				t.Fatalf("the noexec mount probe failed unexpectedly: %v", err)
+			}
+			if !available {
+				e2eSkipUnmet(t, "cannot mount a noexec tmpfs for the TMPDIR check: known environment limitation")
+			}
+			return
+		}
+		t.Run("an unexpected unshare failure fails the mount probe", func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestE2ERunnerClassification$/^the_noexec_mount_probe_classifies_unexpected_failures$", "-test.v")
+			cmd.Dir = "."
+			cmd.Env = append(os.Environ(),
+				"E2E_NOEXEC_PROBE_CHILD=1",
+				e2eProbeStubEnv(t, "echo 'stub unshare: probe subcommand failed unexpectedly' >&2; exit 42")[0],
+			)
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "unexpected") {
+				t.Fatalf("an unexpected probe failure must FAIL, got %v:\n%s", err, out)
+			}
+			if strings.Contains(string(out), "UNMET PREREQUISITE") {
+				t.Fatalf("an unexpected probe failure must not skip:\n%s", out)
+			}
+		})
+		t.Run("a known unshare limitation still skips UNMET", func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestE2ERunnerClassification$/^the_noexec_mount_probe_classifies_unexpected_failures$", "-test.v")
+			cmd.Dir = "."
+			cmd.Env = append(os.Environ(),
+				"E2E_NOEXEC_PROBE_CHILD=1",
+				e2eProbeStubEnv(t, "echo 'unshare: unshare failed: Operation not permitted' >&2; exit 1")[0],
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("a known probe failure must skip, got %v:\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "UNMET PREREQUISITE") {
+				t.Fatalf("a known probe failure must report UNMET PREREQUISITE:\n%s", out)
+			}
+		})
+	})
+
 	t.Run("the nested re-exec honors an executable TMPDIR", func(t *testing.T) {
-		if err := e2eMountProbeAvailable(); err != nil {
-			e2eSkipUnmet(t, "cannot mount a noexec tmpfs for the TMPDIR check: %v", err)
+		available, err := e2eMountProbeAvailable(t)
+		if err != nil {
+			t.Fatalf("cannot decide the noexec mount probe: %v", err)
+		}
+		if !available {
+			e2eSkipUnmet(t, "cannot mount a noexec tmpfs for the TMPDIR check: known environment limitation")
 		}
 		caseDir := t.TempDir()
 		noexec := filepath.Join(caseDir, "noexec")
@@ -650,21 +923,31 @@ exec bash "$@"
 
 // e2eMountProbeAvailable reports whether this environment can mount a
 // tmpfs in a disposable user+mount namespace (needed to simulate a
-// noexec TMPDIR).
-func e2eMountProbeAvailable() error {
+// noexec TMPDIR). true, nil: available. false, nil: a known environment
+// limitation — the caller skips with UNMET. false, err: an unexpected
+// failure — the caller must FAIL with the reason.
+func e2eMountProbeAvailable(t *testing.T) (bool, error) {
+	t.Helper()
 	unshare, err := exec.LookPath("unshare")
 	if err != nil {
-		return fmt.Errorf("locate unshare: %w", err)
+		return false, nil
 	}
-	dir, err := os.MkdirTemp("", "wirelogd-45-mount-probe.")
+	dir, err := os.MkdirTemp("", "w45-mount-probe.")
 	if err != nil {
-		return fmt.Errorf("create the probe directory: %w", err)
+		t.Fatalf("create the mount-probe directory: %v", err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	cmd := exec.Command(unshare, "--user", "--map-root-user", "--mount",
 		"--propagation", "unchanged", "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", dir)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("mount probe: %w: %s", err, strings.TrimSpace(string(out)))
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, nil
 	}
-	return nil
+	var exitErr *exec.ExitError
+	message := strings.TrimSpace(string(out))
+	if errors.As(err, &exitErr) && e2eKnownUnshareMessage(exitErr.ExitCode(), message) {
+		return false, nil
+	}
+	return false, fmt.Errorf("mount probe: %w: %s", err, message)
 }

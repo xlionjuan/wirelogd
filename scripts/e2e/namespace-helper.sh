@@ -44,7 +44,7 @@ if [[ ${1:-} == --mount-fixture || ${1:-} == --mount-run-fixture ]]; then
     # The fixture tree honors TMPDIR through E2E_FIXTURE_ROOT (default
     # /tmp): the target must sit in the reserved handoff-fixture prefix
     # under that root, never anywhere else on the system.
-    [[ $target == "${E2E_FIXTURE_ROOT:-/tmp}"/wirelogd-45-handoff-fixture.*/target ]] || exit 1
+    [[ $target == "${E2E_FIXTURE_ROOT:-/tmp}"/w45-fixture.*/target ]] || exit 1
     [[ -d $target && ! -L $target && $(readlink -e -- "$target") == "$target" ]] || exit 1
     # One root mapping is required: an unprivileged outer user, or the
     # root-in-user-namespace mapping the runner's own suite runs with —

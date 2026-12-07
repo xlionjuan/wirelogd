@@ -45,10 +45,18 @@ and runs the prebuilt test binary inside it:
 The work directory holds executed binaries, so the runner needs an
 executable temporary location: TMPDIR is honored when it can execute a
 probe binary, and when it cannot (a `noexec` mount), the runner falls
-back to `/tmp`, then `/var/tmp`, failing with an explicit `E2E REPORT:
-FAIL` when no candidate works. The daemon and the e2e test binary are
-built into that directory, and the suite's own temporary data keeps
-following TMPDIR.
+back to `/tmp`, failing with an explicit `E2E REPORT: FAIL` when no
+candidate works. Candidates under `/run` or `/var` are rejected even
+when they can execute binaries: the namespace helper mounts a private
+tmpfs over `/run` and the socket-isolation regression over `/var` inside
+their nested layers, so a work root there would vanish exactly when the
+nested re-exec needs the test binary. The probe that tests a candidate
+is created inside a private `mktemp -d` directory within the candidate,
+never as a predictable path in the shared directory itself. The daemon
+and the e2e test binary are built into that directory, the suite's own
+temporary data keeps following TMPDIR, and the runner exports the work
+root as `E2E_EXEC_DIR` so the suite's own executed helper binaries (its
+stubs) live in a location no isolation layer can shadow.
 
 Before `unshare`, the runner opens the original mount and network
 namespace descriptors as FDs 6 and 7. In the new namespaces, the trusted
@@ -74,21 +82,34 @@ test ceiling.
 The socket-isolation regression passes the full namespace handoff
 explicitly (FD 3 for the scenario's network namespace, FDs 6–9 for the
 outer and inner mount/net namespaces) rather than relying on
-inheritance, asserts the precise refusal reason (`refusing kernel E2E:
-socket isolation is not verified: /var/run is not the expected
-symlink`), and was checked by mutation: with the socket-path guard
-disabled, the inner runs stop refusing and the regression fails, so the
-test has teeth. It separately probes whether its required nested user,
-network and mount namespaces are available: a known unavailable
-prerequisite is reported as `UNMET PREREQUISITE` and skipped, not
-counted as verified, while unexpected probe errors and any later helper
-or guard failures fail. The kernel scenario's scratch-interface probe
-classifies the same way: permission failures and a kernel without full
-WireGuard support are unmet prerequisites, while a stale probe
-interface from an interrupted run (`RTNETLINK answers: File exists`) is
-environment pollution, not a missing prerequisite — a collision fails
-the scenario with its reason. An unexpected `ip` failure fails the
-scenario with its reason.
+inheritance. The nested process supplies the inner descriptors itself —
+they are opened from its own current namespaces, so a stale descriptor
+inherited from a previous layer can never reach the handoff — and the
+outer ones are supplied explicitly by its parent. Before the scenarios
+run, the nested process verifies the handoff's identity: the inner
+descriptors must identify the nested namespace it runs in and the outer
+ones a different namespace, so a wrong handoff fails before the guard's
+socket-path check could mask it. The regression asserts the precise
+refusal reason (`refusing kernel E2E: socket isolation is not verified:
+/var/run is not the expected symlink`), and was checked by mutation:
+with the socket-path guard disabled, the inner runs stop refusing and
+the regression fails, so the test has teeth. It separately probes
+whether its required nested user, network and mount namespaces are
+available: a known unavailable prerequisite is reported as `UNMET
+PREREQUISITE` and skipped, not counted as verified, while unexpected
+probe errors and any later helper or guard failures fail. The
+mount-fixture regression probes its nested namespace the same way, so a
+host that denies nested namespace creation reports `UNMET PREREQUISITE`
+instead of a bare failure. The kernel scenario's scratch-interface
+probe classifies the same way by exit code as well as message:
+permission failures and a kernel without full WireGuard support are
+unmet prerequisites only when the `ip` process itself ran and exited
+with the kernel-facing status 1, while a stale probe interface from an
+interrupted run (`RTNETLINK answers: File exists`) is environment
+pollution, not a missing prerequisite — a collision fails the scenario
+with its reason. An unexpected `ip` failure — a launch failure, a
+wrapper exiting with another status — fails the scenario with its
+original exit code.
 
 This is protection against accidental misuse, not a security boundary:
 a malicious same-privilege actor controlling the launcher or descriptor
@@ -105,30 +126,42 @@ the full privileged suite runs with `-test.v` — `go test` prints
 kernel scenario would be invisible and the run would look green —
 and the script greps the captured log for the `UNMET PREREQUISITE`
 marker, exiting 77 on any hit. A passing status is additionally green
-only when every required test result appears in the captured output —
-the kernel scenario and each of its phases, the controlled-snapshot
-suite, and the fixture and isolation suites; a missing result is a
-`FAIL`, never a silent green. Reading the captured log preserves the
-read error's status instead of masquerading as "missing". A missing,
-invalid or mismatched namespace descriptor is instead a test failure:
-the runner reports `FAIL`, normally with exit 1. A successfully
-established namespace may still be unable to run a kernel scenario for
-another reason (for example a kernel without the WireGuard module).
-When a completed suite reports an unmet prerequisite, the runner exits
-77 only after the test process succeeds; this is not a full
-verification pass because at least one required check was skipped. The
-unprivileged namespace probe is classified, not swallowed: a missing
-`unshare` (which also disqualifies the sudo path) or a known
-permission-family failure falls through to the controlled-only
-fallback, while an unexpected probe failure is a `FAIL` that keeps the
-probe's original exit status. The probe's message is compared in the C
-locale (`LC_ALL=C` on the probe command, mirroring the Go probes), so a
+only when every required test result appears as a real result line —
+anchored to the start of the line with its duration, so a diagnostic
+that merely quotes a result cannot stand in for it — and the suite
+binary's final package result line (`PASS`) is present: the kernel
+scenario and each
+of its phases, the controlled-snapshot suite, and the fixture and
+isolation suites; a missing result is a `FAIL`, never a silent green.
+Only missing results whose test — or one of its ancestors — skipped
+with the `UNMET PREREQUISITE` marker are excused, and any excused skip
+turns the run into `UNMET PREREQUISITE` with exit 77 instead of a
+green. Reading the captured log preserves the read error's status
+instead of masquerading as "missing". A missing, invalid or mismatched
+namespace descriptor is instead a test failure: the runner reports
+`FAIL`, normally with exit 1. A successfully established namespace may
+still be unable to run a kernel scenario for another reason (for
+example a kernel without the WireGuard module). When a completed suite
+reports an unmet prerequisite, the runner exits 77 only after the test
+process succeeds; this is not a full verification pass because at least
+one required check was skipped. The unprivileged namespace probe is
+classified, not swallowed: a missing `unshare` (which also disqualifies
+the sudo path) or a known permission-family failure falls through to
+the controlled-only fallback, while an unexpected probe failure is a
+`FAIL` that keeps the probe's original exit status and its diagnostic —
+including a probe process that ran and exited 127 with its own
+diagnostic, which is not the same as an unshare the shell cannot
+execute at all. The probe's message is compared in the C locale
+(`LC_ALL=C` on the probe command, mirroring the Go probes), so a
 localized `unshare` message on a non-English system classifies the same
-way. In full mode with no privilege path, the
-controlled-only fallback runs without verbose output and exits 77 only
-if it succeeds; a failure keeps its own status. For a non-root smoke
-run, if unprivileged namespaces are unavailable, the runner exits 77
-before starting any tests and does not try sudo. GitHub's `E2E`
+way. In full mode with no privilege path, the controlled-only fallback
+runs with verbose output and verifies the controlled result actually
+ran and passed before exiting 77; a filtered or misbuilt suite run
+(`testing: warning: no tests to run`) exits 0 without running anything,
+which is a missing required result — a `FAIL`, never an UNMET — and a
+failure keeps its own status. For a non-root smoke run, if
+unprivileged namespaces are unavailable, the runner exits 77 before
+starting any tests and does not try sudo. GitHub's `E2E`
 workflow (`workflow_dispatch`, `.github/workflows/e2e.yml`) runs the
 same recipe on a hosted runner, where the sudo path applies; there is
 no separate workflow precheck, so the runner alone classifies the
@@ -254,7 +287,10 @@ the Go side, every successful `ip link add` registers its own
 cannot be created still removes the first, and a failed probe add
 never deletes an interface the run did not create. A successfully
 deleted probe disarms its teardown; a failed deletion is retried at
-teardown. The daemon is
+teardown. Every mount-fixture invocation runs in its own process group,
+so the invocation timeout kills the whole fixture process tree — a
+surviving descendant could otherwise keep holding the namespace and
+mounts the launcher created. The daemon is
 stopped through `t.Cleanup` — SIGTERM, then a kill once a timeout
 passes — and it carries a parent-death signal, so it cannot outlive
 the test process even when the process is torn down without running

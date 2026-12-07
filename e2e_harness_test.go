@@ -370,6 +370,59 @@ func e2eProbeFailureKnown(err error) bool {
 	return false
 }
 
+// e2eKernelProbeName is the scratch interface the capability probe
+// creates and deletes once.
+const e2eKernelProbeName = "wge2eprobe"
+
+// e2eKernelInterfaceProbe exercises the scratch-interface capability
+// probe: the name may already be in use — a failed add never deletes an
+// interface this run did not create, which could be anything else
+// carrying the probe name (review T1); a stale probe interface from an
+// interrupted run is environment pollution, so a collision fails with
+// its reason instead of being called an unmet prerequisite.
+func e2eKernelInterfaceProbe(t *testing.T) (bool, error) {
+	t.Helper()
+	return e2eProbe(func(op string) error {
+		if op == "add" {
+			return runIP(t, "link", "add", e2eKernelProbeName, "type", "wireguard")
+		}
+		return runIP(t, "link", "del", e2eKernelProbeName)
+	}, t.Cleanup)
+}
+
+// e2eIPFailureKnown reports whether a failed runIP invocation is a known
+// environment limitation: the ip process itself ran and exited 1 — the
+// status every kernel RTNETLINK denial carries — with a
+// permission-family message. A launch failure or any other exit code (a
+// wrapper crashing with exit 42, a missing interpreter) is an
+// unexpected failure and must FAIL with its original exit code, never
+// skip or report UNMET.
+func e2eIPFailureKnown(err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		return false
+	}
+	return e2eProbeFailureKnown(err)
+}
+
+// e2eClassifyKernelProbeFailure reports a failed capability probe to
+// the test: a known environment limitation is an unmet prerequisite; an
+// unexpected probe failure is a FAIL with its reason, never a skip or
+// UNMET; and a failed delete fails either way.
+func e2eClassifyKernelProbeFailure(t *testing.T, created bool, err error) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	if !created {
+		if e2eIPFailureKnown(err) {
+			e2eSkipUnmet(t, "cannot create the probe interface %s: %v — run through `just test-e2e`", e2eKernelProbeName, err)
+		}
+		t.Fatalf("unexpected failure creating the probe interface %s: %v", e2eKernelProbeName, err)
+	}
+	t.Fatalf("delete the probe interface %s: %v", e2eKernelProbeName, err)
+}
+
 // e2eRequireKernelWireGuard gates the kernel scenario on one isolated
 // network namespace with live administration rights for kernel
 // WireGuard, and returns the wgctrl client used for the scenario's own
@@ -400,31 +453,10 @@ func e2eRequireKernelWireGuard(t *testing.T) *wgctrl.Client {
 		e2eSkipUnmet(t, "cannot open a kernel WireGuard control client: %v", err)
 	}
 
-	// Capability probe: create and delete one scratch interface. The
-	// name may already be in use — a failed add never deletes an
-	// interface this run did not create, which could be anything else
-	// carrying the probe name (review T1); a stale probe interface from
-	// an interrupted run is environment pollution, so a collision fails
-	// with its reason instead of being called an unmet prerequisite.
-	const probe = "wge2eprobe"
-	created, err := e2eProbe(func(op string) error {
-		if op == "add" {
-			return runIP(t, "link", "add", probe, "type", "wireguard")
-		}
-		return runIP(t, "link", "del", probe)
-	}, t.Cleanup)
+	created, err := e2eKernelInterfaceProbe(t)
 	if err != nil {
 		_ = c.Close()
-		if !created {
-			// A known environment limitation is an unmet prerequisite;
-			// an unexpected probe failure is a FAIL with its reason,
-			// never a skip or UNMET.
-			if e2eProbeFailureKnown(err) {
-				e2eSkipUnmet(t, "cannot create the probe interface %s: %v — run through `just test-e2e`", probe, err)
-			}
-			t.Fatalf("unexpected failure creating the probe interface %s: %v", probe, err)
-		}
-		t.Fatalf("delete the probe interface %s: %v", probe, err)
+		e2eClassifyKernelProbeFailure(t, created, err)
 	}
 	return c
 }
@@ -744,9 +776,11 @@ func (d *e2eDaemon) readAudit() (e2eAudit, error) {
 
 // waitAudit polls the audit stream until cond accepts it, and fails
 // with the last parse when the deadline passes first. Per-poll read
-// errors are never swallowed: the last one is carried into the failure
-// message, because a stream that never satisfied the condition with
-// "0 audit records" and no hint why is a dead end (review).
+// errors are never swallowed: the most recent read error is carried
+// into the failure message even when later polls succeeded without
+// satisfying the condition, because a stream that never satisfied the
+// condition with "0 audit records" and no hint why is a dead end
+// (review).
 func (d *e2eDaemon) waitAudit(t *testing.T, timeout time.Duration, cond func(e2eAudit) bool) e2eAudit {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -756,7 +790,6 @@ func (d *e2eDaemon) waitAudit(t *testing.T, timeout time.Duration, cond func(e2e
 		read, err := d.readAudit()
 		if err == nil {
 			last = read
-			lastErr = nil
 			if cond(last) {
 				return last
 			}
@@ -765,7 +798,7 @@ func (d *e2eDaemon) waitAudit(t *testing.T, timeout time.Duration, cond func(e2e
 		}
 		if !time.Now().Before(deadline) {
 			if lastErr != nil {
-				t.Fatalf("the audit stream never satisfied the condition within %s; the last read failed: %v\nlast parse:\n%s%s",
+				t.Fatalf("the audit stream never satisfied the condition within %s; the most recent read error: %v\nlast parse:\n%s%s",
 					timeout, lastErr, last.describe(), d.diagnosticsTail())
 			}
 			t.Fatalf("the audit stream never satisfied the condition within %s\nlast parse:\n%s%s",
@@ -878,6 +911,42 @@ func (d *e2eDaemon) diagnosticsTail() string {
 	return b.String()
 }
 
+// e2eExecutableTempDir creates a temporary directory from which
+// binaries can be executed. The runner exports its own work root as
+// E2E_EXEC_DIR: the isolation layers mount over /run and /var, and the
+// caller's TMPDIR may itself be noexec, so every directory a stub or a
+// helper binary is written to is probed with a real exec before use.
+func e2eExecutableTempDir(t *testing.T) string {
+	t.Helper()
+	var candidates []string
+	if p := os.Getenv("E2E_EXEC_DIR"); p != "" {
+		candidates = append(candidates, p)
+	}
+	if p := os.TempDir(); p != "" {
+		candidates = append(candidates, p)
+	}
+	candidates = append(candidates, "/tmp")
+	for _, dir := range candidates {
+		d, err := os.MkdirTemp(dir, "wirelogd-e2e-exec.")
+		if err != nil {
+			continue
+		}
+		probe := filepath.Join(d, "probe")
+		if err := os.WriteFile(probe, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			_ = os.RemoveAll(d)
+			continue
+		}
+		if err := exec.Command(probe).Run(); err != nil {
+			_ = os.RemoveAll(d)
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(d) })
+		return d
+	}
+	t.Fatalf("no executable temporary directory available (tried %v)", candidates)
+	return ""
+}
+
 // e2eDaemonBinary locates the daemon binary: the runner script builds
 // it before entering the namespace (E2E_WIRELOGD_BIN); a direct go test
 // run builds it as a fallback.
@@ -889,7 +958,8 @@ func e2eDaemonBinary(t *testing.T) string {
 		}
 		return p
 	}
-	bin := filepath.Join(t.TempDir(), "wirelogd")
+	dir := e2eExecutableTempDir(t)
+	bin := filepath.Join(dir, "wirelogd")
 	cmd := exec.Command("go", "build", "-o", bin, ".")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build the daemon: %v\n%s", err, out)
@@ -903,6 +973,13 @@ func e2eDaemonBinary(t *testing.T) string {
 // is a FAIL, never a skip — a stale probe interface (RTNETLINK's
 // "File exists") is environment pollution, so it FAILs with its reason.
 func TestE2EProbeFailureClassification(t *testing.T) {
+	if os.Getenv("E2E_KERNEL_PROBE_CHILD") == "1" {
+		// The child runs only the capability probe against the stubbed
+		// `ip` from its PATH.
+		created, err := e2eKernelInterfaceProbe(t)
+		e2eClassifyKernelProbeFailure(t, created, err)
+		return
+	}
 	for _, tc := range []struct {
 		name      string
 		err       error
@@ -924,29 +1001,120 @@ func TestE2EProbeFailureClassification(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("exit-code classification of runIP failures", func(t *testing.T) {
+		// The message alone is not enough: a stub `ip` that exits 42
+		// with a permission-sounding diagnostic is an unexpected failure,
+		// while the kernel-facing exit status 1 with the same families is
+		// a known limitation.
+		for _, tc := range []struct {
+			name      string
+			script    string
+			wantKnown bool
+		}{
+			{"rtnetlink-denied", "echo 'ip: RTNETLINK answers: Operation not permitted' >&2; exit 1", true},
+			{"stale-interface", "echo 'ip: RTNETLINK answers: File exists' >&2; exit 1", false},
+			{"wrapper-exit-42", "echo 'wrapper stopped: Permission denied' >&2; exit 42", false},
+			{"wrapper-exit-127", "echo 'wrapper: cannot execute: required file not found' >&2; exit 127", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stubDir := e2eExecutableTempDir(t)
+				stub := filepath.Join(stubDir, "ip")
+				if err := os.WriteFile(stub, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", stubDir+":"+os.Getenv("PATH"))
+				err := runIP(t, "link", "add", e2eKernelProbeName, "type", "wireguard")
+				if err == nil {
+					t.Fatal("the stub must fail")
+				}
+				if got := e2eIPFailureKnown(err); got != tc.wantKnown {
+					t.Fatalf("e2eIPFailureKnown(%v) = %t, want %t", err, got, tc.wantKnown)
+				}
+			})
+		}
+	})
+
+	t.Run("an unexpected ip exit status fails the kernel probe", func(t *testing.T) {
+		stubDir := e2eExecutableTempDir(t)
+		stub := filepath.Join(stubDir, "ip")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\necho 'wrapper stopped: Permission denied' >&2\nexit 42\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestE2EProbeFailureClassification$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			"E2E_KERNEL_PROBE_CHILD=1",
+			"PATH="+stubDir+":"+os.Getenv("PATH"),
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "unexpected failure creating the probe interface") {
+			t.Fatalf("a wrapper exiting 42 must FAIL the kernel probe, got %v:\n%s", err, out)
+		}
+		if strings.Contains(string(out), "UNMET PREREQUISITE") {
+			t.Fatalf("a wrapper's exit 42 must not classify as an unmet prerequisite:\n%s", out)
+		}
+		if !strings.Contains(string(out), "exit status 42") {
+			t.Fatalf("the failure must keep the original exit status:\n%s", out)
+		}
+	})
 }
 
 // TestE2EWaitAuditDeadlineDiagnostics pins the audit polling helper's
 // deadline failure: a poll window that expires must fail with the last
-// parse AND, when the reads were failing, the last read error — never a
-// bare "0 audit records" with no hint why (review).
+// parse AND, when the reads were failing, the most recent read error —
+// never a bare "0 audit records" with no hint why (review).
 func TestE2EWaitAuditDeadlineDiagnostics(t *testing.T) {
-	if os.Getenv("E2E_WAIT_AUDIT_DEADLINE_CHILD") == "1" {
-		// The audit file sits under a directory that does not exist,
-		// so every poll read fails until the deadline.
-		d := &e2eDaemon{auditPath: filepath.Join(t.TempDir(), "missing-dir", "audit.jsonl")}
-		d.waitAudit(t, 300*time.Millisecond, func(e2eAudit) bool { return false })
+	if mode := os.Getenv("E2E_WAIT_AUDIT_DEADLINE_CHILD"); mode != "" {
+		switch mode {
+		case "every-read":
+			// The audit file sits under a directory that does not exist,
+			// so every poll read fails until the deadline.
+			d := &e2eDaemon{auditPath: filepath.Join(t.TempDir(), "missing-dir", "audit.jsonl")}
+			d.waitAudit(t, 300*time.Millisecond, func(e2eAudit) bool { return false })
+		case "intermittent":
+			// The first reads fail, then the stream appears but never
+			// satisfies the condition: the earlier read error must
+			// still reach the deadline failure (review).
+			dir := t.TempDir()
+			auditPath := filepath.Join(dir, "audit.jsonl")
+			go func() {
+				time.Sleep(100 * time.Millisecond)
+				if err := os.WriteFile(auditPath, []byte("{\"event\":\"observation_resumed\"}\n"), 0o644); err != nil {
+					panic(err)
+				}
+			}()
+			d := &e2eDaemon{auditPath: auditPath}
+			d.waitAudit(t, 600*time.Millisecond, func(e2eAudit) bool { return false })
+		default:
+			t.Fatalf("unknown child mode %q", mode)
+		}
 		return
 	}
-	cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestE2EWaitAuditDeadlineDiagnostics$")
-	cmd.Env = append(os.Environ(), "E2E_WAIT_AUDIT_DEADLINE_CHILD=1")
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("a poll window that expired with failing reads must fail the test, output:\n%s", out)
-	}
-	if !strings.Contains(string(out), "the last read failed") || !strings.Contains(string(out), "no such file or directory") {
-		t.Fatalf("the deadline failure must surface the last read error, output:\n%s", out)
-	}
+	t.Run("an expired window with failing reads surfaces the read error", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestE2EWaitAuditDeadlineDiagnostics$")
+		cmd.Env = append(os.Environ(), "E2E_WAIT_AUDIT_DEADLINE_CHILD=every-read")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("a poll window that expired with failing reads must fail the test, output:\n%s", out)
+		}
+		if !strings.Contains(string(out), "the most recent read error") || !strings.Contains(string(out), "no such file or directory") {
+			t.Fatalf("the deadline failure must surface the read error, output:\n%s", out)
+		}
+	})
+	t.Run("an intermittent read error is still reported at the deadline", func(t *testing.T) {
+		// The last poll succeeded (the stream appeared mid-window), so a
+		// deadline failure that only carries the last parse would
+		// discard the earlier read error entirely (review).
+		cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestE2EWaitAuditDeadlineDiagnostics$")
+		cmd.Env = append(os.Environ(), "E2E_WAIT_AUDIT_DEADLINE_CHILD=intermittent")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("a poll window that expired with a never-satisfying stream must fail the test, output:\n%s", out)
+		}
+		if !strings.Contains(string(out), "the most recent read error") || !strings.Contains(string(out), "no such file or directory") {
+			t.Fatalf("the deadline failure must keep the intermittent read error, output:\n%s", out)
+		}
+	})
 }
 
 // e2eWantHandshake is one expected handshake record.

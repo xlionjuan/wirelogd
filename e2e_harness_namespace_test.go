@@ -4,8 +4,10 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -63,21 +65,122 @@ func TestE2ENamespaceIdentity(t *testing.T) {
 	}
 }
 
-func TestE2ENamespaceHelperHandoff(t *testing.T) {
-	if os.Getenv("E2E_TEST_HELPER_HANDOFF") == "1" {
-		if err := e2eCheckNetnsFD(os.Getenv(e2eRunnerNetnsEnv)); err != nil {
-			t.Fatalf("runner helper descriptor: %v", err)
+// e2eNamespaceProbe probes unprivileged user/network namespace creation
+// the same way e2eSocketNamespaceProbe probes the regression's user/
+// network/mount namespaces: true, nil — available; false, nil — a known
+// environment limitation (missing binary or a permission-family
+// failure); false, err — an unexpected failure the caller must FAIL.
+func e2eNamespaceProbe(binary string) (bool, error) {
+	path, err := exec.LookPath(binary)
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			return false, nil
 		}
+		return false, fmt.Errorf("locate unshare: %w", err)
+	}
+	cmd := exec.Command(path, "--user", "--map-root-user", "--net", "true")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	message := strings.TrimSpace(string(out))
+	if errors.As(err, &exitErr) && e2eKnownUnshareMessage(exitErr.ExitCode(), message) {
+		return false, nil
+	}
+	return false, fmt.Errorf("user/network namespace probe failed: %w: %s", err, message)
+}
+
+// e2eProbeStubEnv writes one unshare stub under an executable temporary
+// directory and returns a PATH placing it first.
+func e2eProbeStubEnv(t *testing.T, script string) []string {
+	t.Helper()
+	stubDir := e2eExecutableTempDir(t)
+	stub := filepath.Join(stubDir, "unshare")
+	if err := os.WriteFile(stub, []byte("#!/bin/bash\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"PATH=" + stubDir + ":" + os.Getenv("PATH")}
+}
+
+// e2eRunProbeChild runs one probe-classification child scenario and
+// asserts its outcome: script is the stub unshare body, wantFail pins
+// FAIL with the "unexpected" wording, wantSkip pins an UNMET skip.
+func e2eRunProbeChild(t *testing.T, script string, wantFail, wantSkip bool) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestE2ENamespaceHelperHandoff$", "-test.v")
+	cmd.Env = append(os.Environ(),
+		"E2E_TEST_HELPER_CHILD=probe",
+		e2eProbeStubEnv(t, script)[0],
+	)
+	out, err := cmd.CombinedOutput()
+	if wantFail {
+		if err == nil || !strings.Contains(string(out), "unexpected") {
+			t.Fatalf("an unexpected probe failure must FAIL, got %v:\n%s", err, out)
+		}
+		if strings.Contains(string(out), "UNMET PREREQUISITE") {
+			t.Fatalf("an unexpected probe failure must not skip:\n%s", out)
+		}
+	}
+	if wantSkip {
+		if err != nil {
+			t.Fatalf("a known probe failure must skip, got %v:\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "UNMET PREREQUISITE") {
+			t.Fatalf("a known probe failure must report UNMET PREREQUISITE:\n%s", out)
+		}
+	}
+}
+
+func TestE2ENamespaceHelperHandoff(t *testing.T) {
+	if mode := os.Getenv("E2E_TEST_HELPER_CHILD"); mode != "" {
+		if mode != "handoff" && mode != "probe" {
+			t.Fatalf("unknown child mode %q", mode)
+		}
+		if mode == "handoff" {
+			if err := e2eCheckNetnsFD(os.Getenv(e2eRunnerNetnsEnv)); err != nil {
+				t.Fatalf("runner helper descriptor: %v", err)
+			}
+			return
+		}
+		// Probe classification against the stubbed unshare from PATH:
+		// an unexpected failure fails the test, a known limitation
+		// skips with UNMET — never the other way around.
+		available, err := e2eNamespaceProbe("unshare")
+		if err != nil {
+			t.Fatalf("the namespace probe failed unexpectedly: %v", err)
+		}
+		if !available {
+			e2eSkipUnmet(t, "unprivileged user/network namespaces unavailable: known environment limitation")
+		}
+		t.Log("stub probe: namespaces available")
 		return
 	}
-	if out, err := exec.Command("unshare", "--user", "--map-root-user", "--net", "true").CombinedOutput(); err != nil {
-		e2eSkipUnmet(t, "unprivileged user/network namespaces unavailable: %v: %s", err, out)
-	}
-	cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", "bash", "scripts/e2e/namespace-helper.sh", "/proc/thread-self/ns/net", os.Args[0], "-test.run=^TestE2ENamespaceHelperHandoff$")
-	cmd.Env = append(os.Environ(), "E2E_TEST_HELPER_HANDOFF=1")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("namespace helper handoff: %v: %s", err, out)
-	}
+	t.Run("an unexpected unshare failure fails the namespace probe", func(t *testing.T) {
+		e2eRunProbeChild(t,
+			"echo 'stub unshare: probe subcommand failed unexpectedly' >&2; exit 42",
+			true, false)
+	})
+	t.Run("a known unshare limitation still skips UNMET", func(t *testing.T) {
+		e2eRunProbeChild(t,
+			"echo 'unshare: unshare failed: Operation not permitted' >&2; exit 1",
+			false, true)
+	})
+	t.Run("handoff", func(t *testing.T) {
+		available, err := e2eNamespaceProbe("unshare")
+		if err != nil {
+			t.Fatalf("the namespace probe failed unexpectedly: %v", err)
+		}
+		if !available {
+			e2eSkipUnmet(t, "unprivileged user/network namespaces unavailable: known environment limitation")
+		}
+		cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", "bash", "scripts/e2e/namespace-helper.sh", "/proc/thread-self/ns/net", os.Args[0], "-test.run=^TestE2ENamespaceHelperHandoff$")
+		cmd.Env = append(os.Environ(), "E2E_TEST_HELPER_CHILD=handoff")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("namespace helper handoff: %v: %s", err, out)
+		}
+	})
 }
 
 func TestE2ENamespaceHelperOpenFailure(t *testing.T) {
@@ -95,15 +198,44 @@ func TestE2ENamespaceHelperOpenFailure(t *testing.T) {
 }
 
 func TestE2ENamespaceDifferentProcess(t *testing.T) {
-	if os.Getenv("E2E_TEST_DIFFERENT_NETNS") == "1" {
-		if err := e2eCheckNetnsFD("3"); err == nil || !strings.Contains(err.Error(), "does not match") {
-			t.Fatalf("expected a namespace identity mismatch, got %v", err)
+	if mode := os.Getenv("E2E_TEST_DIFFERENT_NETNS_CHILD"); mode != "" {
+		switch mode {
+		case "identity":
+			if err := e2eCheckNetnsFD("3"); err == nil || !strings.Contains(err.Error(), "does not match") {
+				t.Fatalf("expected a namespace identity mismatch, got %v", err)
+			}
+		case "probe":
+			// Probe classification against the stubbed unshare from
+			// PATH: an unexpected failure fails the test.
+			if _, err := e2eNamespaceProbe("unshare"); err != nil {
+				t.Fatalf("the namespace probe failed unexpectedly: %v", err)
+			}
+		default:
+			t.Fatalf("unknown child mode %q", mode)
 		}
 		return
 	}
-	if out, err := exec.Command("unshare", "--user", "--map-root-user", "--net", "true").CombinedOutput(); err != nil {
-		e2eSkipUnmet(t, "unprivileged user/network namespaces unavailable: %v: %s", err, out)
+	available, err := e2eNamespaceProbe("unshare")
+	if err != nil {
+		t.Fatalf("the namespace probe failed unexpectedly: %v", err)
 	}
+	if !available {
+		e2eSkipUnmet(t, "unprivileged user/network namespaces unavailable: known environment limitation")
+	}
+	t.Run("an unexpected unshare failure fails the namespace probe", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestE2ENamespaceDifferentProcess$", "-test.v")
+		cmd.Env = append(os.Environ(),
+			"E2E_TEST_DIFFERENT_NETNS_CHILD=probe",
+			e2eProbeStubEnv(t, "echo 'stub unshare: probe subcommand failed unexpectedly' >&2; exit 42")[0],
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "unexpected") {
+			t.Fatalf("an unexpected probe failure must FAIL, got %v:\n%s", err, out)
+		}
+		if strings.Contains(string(out), "UNMET PREREQUISITE") {
+			t.Fatalf("an unexpected probe failure must not skip:\n%s", out)
+		}
+	})
 	netns, err := os.Open("/proc/thread-self/ns/net")
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +243,7 @@ func TestE2ENamespaceDifferentProcess(t *testing.T) {
 	defer func() { _ = netns.Close() }()
 	cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", os.Args[0], "-test.run=^TestE2ENamespaceDifferentProcess$")
 	cmd.ExtraFiles = []*os.File{netns}
-	cmd.Env = append(os.Environ(), "E2E_TEST_DIFFERENT_NETNS=1")
+	cmd.Env = append(os.Environ(), "E2E_TEST_DIFFERENT_NETNS_CHILD=identity")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("different namespace child: %v: %s", err, out)
 	}

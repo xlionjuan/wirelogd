@@ -25,9 +25,12 @@
 # Every outcome reaches one classification (review T3): a build or
 # suite failure gets an explicit FAIL line and keeps its nonzero exit
 # code — including an unshare that cannot start the namespace at suite
-# time — and a passing privileged run is still checked for the UNMET
-# PREREQUISITE marker, because the suite runs with -test.v so skip
-# messages reach the captured log.
+# time — and a passing privileged run is green only when every required
+# test result appears as a real result line, anchored, with the go test
+# package result line present: a missing result is a FAIL, and only
+# results excused by an UNMET-PREREQUISITE skip turn the run into an
+# UNMET with exit 77 (the suite runs with -test.v so skip messages
+# reach the captured log).
 #
 # The unprivileged namespace probe is classified, not swallowed: a
 # known permission-family failure falls through to the sudo path or the
@@ -59,24 +62,37 @@ cd "$root"
 # The work dir holds executed binaries: the nested re-exec needs an
 # executable location. TMPDIR is honored when it can execute binaries;
 # when it cannot (for example noexec /tmp with TMPDIR pointing elsewhere,
-# or a noexec TMPDIR), the run falls back to /tmp, then /var/tmp, and
-# fails explicitly when no candidate works — never with a mysterious
-# exec failure inside the namespace.
+# or a noexec TMPDIR), the run falls back to /tmp, and fails explicitly
+# when no candidate works — never with a mysterious exec failure inside
+# the namespace. Candidates under /run or /var are rejected even when
+# they can execute binaries: the namespace helper mounts a private tmpfs
+# over /run and the socket-isolation regression over /var inside their
+# nested layers, so a work root there would vanish exactly when the
+# nested re-exec needs the test binary.
 e2e_dir_executes() {
-    local dir="$1" probe
-    probe="$dir/.wirelogd-e2e-exec-probe.$$"
+    local dir="$1" probe_dir probe
+    # The probe must never create a predictable path directly in a
+    # shared directory: as root, a colliding path could be opened,
+    # chmod'ed, executed or deleted by another local process. A private
+    # mktemp -d directory (0700) inside the candidate is created first,
+    # and the probe lives and dies inside it.
+    if ! probe_dir=$(mktemp -d "$dir/wirelogd-e2e-exec-probe.XXXXXX" 2>/dev/null); then
+        return 1
+    fi
+    probe="$probe_dir/probe"
     if ! printf '#!/bin/sh\nexit 0\n' > "$probe" 2>/dev/null; then
+        rm -rf -- "$probe_dir"
         return 1
     fi
     if ! chmod +x "$probe" 2>/dev/null; then
-        rm -f -- "$probe"
+        rm -rf -- "$probe_dir"
         return 1
     fi
     if ! "$probe" 2>/dev/null; then
-        rm -f -- "$probe"
+        rm -rf -- "$probe_dir"
         return 1
     fi
-    rm -f -- "$probe"
+    rm -rf -- "$probe_dir"
     return 0
 }
 
@@ -84,16 +100,23 @@ work_root_candidates=()
 if [ -n "${TMPDIR:-}" ]; then
     work_root_candidates+=("$TMPDIR")
 fi
-work_root_candidates+=("/tmp" "/var/tmp")
+work_root_candidates+=("/tmp")
 work_root=
 for candidate in "${work_root_candidates[@]}"; do
+    # Resolve symlinks so a candidate cannot sit under /run or /var
+    # behind an alias.
+    if real=$(readlink -f -- "$candidate" 2>/dev/null); then
+        case $real in
+            /run|/run/*|/var|/var/*) continue ;;
+        esac
+    fi
     if e2e_dir_executes "$candidate"; then
         work_root=$candidate
         break
     fi
 done
 if [ -z "$work_root" ]; then
-    echo "E2E REPORT: FAIL — no executable temporary directory found (tried: ${work_root_candidates[*]}); the nested re-exec needs one." >&2
+    echo "E2E REPORT: FAIL — no executable temporary directory found outside /run and /var (tried: ${work_root_candidates[*]}); the nested re-exec needs one, and the isolation layers mount over /run and /var." >&2
     exit 1
 fi
 
@@ -104,6 +127,10 @@ else
     echo "E2E REPORT: FAIL — creating the temporary directory failed (exit $status)." >&2
     exit "$status"
 fi
+# The suite's stub-based tests need executable locations for their own
+# helper binaries: point them at the runner's work root, which never
+# sits under /run or /var.
+export E2E_EXEC_DIR="$work"
 
 report="$work/e2e-output.log"
 
@@ -198,6 +225,122 @@ report_fail() {
     echo "E2E REPORT: FAIL — the e2e suite exited with status $1; the full output is above." >&2
 }
 
+# anchored_result greps the captured report for one go-test result line:
+# the line must be a real result line — start of line, optional test
+# indentation, the result, the exact test name and a duration — so a
+# diagnostic that merely quotes a result line cannot stand in for it.
+# Exit 0 when present, 1 when absent, and a read error (any other grep
+# status) becomes an explicit FAIL with the grep's own status instead of
+# masquerading as a missing result.
+anchored_result() {
+    local result="$1" name="$2" grep_status=0
+    grep -Eq -- "^[[:space:]]*--- $result: $name \\(.*s\\)\$" "$report" || grep_status=$?
+    if [ "$grep_status" -le 1 ]; then
+        return "$grep_status"
+    fi
+    echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
+    exit "$grep_status"
+}
+
+# unmet_skip_names prints the names of tests skipped with the UNMET
+# PREREQUISITE marker: with -test.v, go test prints the skip message
+# before the result line, so a SKIP result whose preceding block (since
+# the last result line) contains the marker is an excused,
+# known-environment skip.
+unmet_skip_names() {
+    awk '
+        /^[[:space:]]*--- SKIP: / {
+            line = $0
+            sub(/^[[:space:]]*--- SKIP: /, "", line)
+            sub(/ \(.*/, "", line)
+            if (unmet) print line
+            unmet = 0
+            next
+        }
+        /^[[:space:]]*--- (PASS|FAIL): / {
+            unmet = 0
+            next
+        }
+        /UNMET PREREQUISITE/ {
+            unmet = 1
+        }
+    ' "$report"
+}
+
+# result_excused reports whether a missing required result belongs to a
+# test — or a test under an ancestor — that skipped with the UNMET
+# PREREQUISITE marker: that is a known environment limitation, not a
+# missing verification.
+result_excused() {
+    local name="$1" skip
+    while IFS= read -r skip; do
+        [ -z "$skip" ] && continue
+        if [ "$name" = "$skip" ] || [[ "$name" == "$skip"/* ]]; then
+            return 0
+        fi
+    done <<< "$2"
+    return 1
+}
+
+# verify_results checks every required name argument against the
+# captured report: an anchored PASS line must exist, and the suite
+# binary's final package result line (PASS) must be present — a filtered
+# or misbuilt suite run exits 0 without printing either. A missing result whose test (or
+# one of its ancestors) skipped with the UNMET PREREQUISITE marker is an
+# excused, known-environment skip; any other missing result is a FAIL.
+# When every required result either passed or was excused and at least
+# one was excused, the run reports UNMET PREREQUISITE with exit 77. A
+# missing UNMET marker on a passing run stays a safety net: the report
+# is still grepped for it after the results check out.
+verify_results() {
+    local name grep_status=0 unmet=0 skip_names awk_status=0
+    skip_names=$(unmet_skip_names) || awk_status=$?
+    if [ "$awk_status" -gt 0 ]; then
+        echo "E2E REPORT: FAIL — reading the e2e output failed (exit $awk_status)." >&2
+        exit "$awk_status"
+    fi
+    for name in "$@"; do
+        if anchored_result PASS "$name"; then
+            continue
+        fi
+        if result_excused "$name" "$skip_names"; then
+            unmet=1
+            continue
+        fi
+        echo "E2E REPORT: FAIL — required test result missing: $name" >&2
+        return 1
+    done
+    # The suite binary's own package result line: a filtered or misbuilt
+    # invocation exits 0 with "testing: warning: no tests to run" and a
+    # bare PASS, but every required result is missing, so the result
+    # check above fails first; the final PASS line pins that the binary
+    # completed its package run at all.
+    grep -Eq '^PASS$' "$report" || grep_status=$?
+    if [ "$grep_status" -gt 1 ]; then
+        echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
+        exit "$grep_status"
+    fi
+    if [ "$grep_status" -ne 0 ]; then
+        echo "E2E REPORT: FAIL — the suite's package result line (PASS) is missing." >&2
+        return 1
+    fi
+    if [ "$unmet" -eq 1 ]; then
+        echo "E2E REPORT: UNMET PREREQUISITE — at least one required verification did not run; see the skip messages above." >&2
+        return 77
+    fi
+    grep_status=0
+    grep -q 'UNMET PREREQUISITE' "$report" || grep_status=$?
+    if [ "$grep_status" -gt 1 ]; then
+        echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
+        exit "$grep_status"
+    fi
+    if [ "$grep_status" -eq 0 ]; then
+        echo "E2E REPORT: UNMET PREREQUISITE — at least one required verification did not run; see the skip messages above." >&2
+        return 77
+    fi
+    return 0
+}
+
 # e2e_probe_unpriv_namespaces classifies the unprivileged namespace
 # probe instead of treating every failure as "unavailable":
 #
@@ -226,9 +369,21 @@ e2e_probe_unpriv_namespaces() {
         return 0
     fi
     if [ "$probe_status" -eq 127 ]; then
-        # command not found: the binary is broken or missing — no
-        # namespace path can work, sudo included.
-        return 2
+        # command -v already found the binary, so a 127 from the probe
+        # is either the invoking shell's own exec failure (a binary that
+        # vanished after the lookup, a broken interpreter) or the probe
+        # process's own "command not found". Only that exec-failure
+        # phrasing classifies as missing-or-broken; a probe that ran
+        # and exited 127 with its own diagnostic is an unexpected
+        # failure: keep the original status and the diagnostic.
+        case $message in
+            *"command not found"*|*"No such file or directory"*|*"cannot execute"*)
+                return 2 ;;
+            *)
+                echo "unexpected namespace probe failure (exit 127): $message" >&2
+                e2e_probe_original_status=$probe_status
+                return 199 ;;
+        esac
     fi
     if [ "$probe_status" -ne 1 ]; then
         e2e_probe_original_status=$probe_status
@@ -259,19 +414,24 @@ unmet_smoke_exit() {
 
 # run_controlled_only_fallback runs the controlled-snapshot suite with no
 # namespace path and exits 77 when it succeeds: the kernel scenario is
-# NOT green and the report says so. A failing fallback keeps its own
-# exit code under an explicit FAIL.
+# NOT green and the report says so. The fallback runs with -test.v and
+# verifies the controlled result actually passed — a filtered or misbuilt
+# suite run ("testing: warning: no tests to run") exits 0 without running
+# anything, which is a missing required result, i.e. a FAIL, never an
+# UNMET. A failing fallback keeps its own exit code under an explicit
+# FAIL.
 run_controlled_only_fallback() {
     echo "No privilege path to a dedicated network namespace." >&2
     echo "  Tried: root, unshare --user --map-root-user --net, passwordless sudo." >&2
     echo "  The kernel WireGuard scenario needs CAP_NET_ADMIN over a throwaway" >&2
     echo "  network namespace. Running only the controlled-snapshot suite; the" >&2
     echo "  kernel scenario is NOT green." >&2
-    run_suite "$work/wirelogd-e2e.test" -test.count=1 -test.timeout=10m -test.run '^TestE2EControlledEdgeCases$' || status=$?
+    run_suite "$work/wirelogd-e2e.test" -test.v -test.count=1 -test.timeout=10m -test.run '^TestE2EControlledEdgeCases$' || status=$?
     if [ "$status" -ne 0 ]; then
         report_fail "$status"
         exit "$status"
     fi
+    verify_results 'TestE2EControlledEdgeCases' || exit "$?"
     echo "E2E REPORT: UNMET PREREQUISITE — no privilege path to a dedicated network namespace." >&2
     exit 77
 }
@@ -320,55 +480,36 @@ if [ "$status" -ne 0 ]; then
     report_fail "$status"
     exit "$status"
 fi
-# find_passing_result greps the captured report for one passing result
-# line: exit 0 when present, 1 when absent, and a read error (any other
-# grep status) becomes an explicit FAIL with the grep's own status
-# instead of masquerading as a missing result.
-find_passing_result() {
-    local name="$1" grep_status=0
-    grep -Fq -- "--- PASS: $name " "$report" || grep_status=$?
-    if [ "$grep_status" -le 1 ]; then
-        return "$grep_status"
-    fi
-    echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
-    exit "$grep_status"
-}
-
-# The suite passed; UNMET PREREQUISITE anywhere in the captured log
-# means a required verification skipped: exit 77, never a green run.
-# The -test.v flag above is what makes the skip messages reach $report.
-grep_status=0
-grep -q 'UNMET PREREQUISITE' "$report" || grep_status=$?
-if [ "$grep_status" -eq 0 ]; then
-    echo "E2E REPORT: UNMET PREREQUISITE — at least one required verification did not run; see the skip messages above." >&2
-    exit 77
-fi
-if [ "$grep_status" -ne 1 ]; then
-    echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
-    exit "$grep_status"
-fi
 
 if "$smoke"; then
     # Kernel smoke is partial by design: only its two phases must have
-    # passed, and each missing phase is an explicit FAIL, never green.
+    # passed, each as a real result line, and the package result line
+    # must be present. A missing phase is an explicit FAIL, never green.
     for phase in namespace_without_devices_emits_nothing first_handshake_over_real_traffic; do
-        if ! find_passing_result "TestE2ERealKernelHandshakeAuditing/$phase"; then
+        if ! anchored_result PASS "TestE2ERealKernelHandshakeAuditing/$phase"; then
             echo "E2E REPORT: FAIL — kernel smoke phase $phase did not pass." >&2
             exit 1
         fi
     done
+    grep_status=0
+    grep -Eq '^PASS$' "$report" || grep_status=$?
+    if [ "$grep_status" -gt 1 ]; then
+        echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
+        exit "$grep_status"
+    fi
+    if [ "$grep_status" -ne 0 ]; then
+        echo "E2E REPORT: FAIL — the suite's package result line (PASS) is missing." >&2
+        exit 1
+    fi
     echo 'E2E REPORT: PARTIAL — kernel smoke passed; the full suite did not run.'
 else
     # A passing status is green only when every required test result —
     # the kernel scenario and each of its phases, plus the controlled,
-    # fixture and isolation suites — is present in the captured output.
-    # A missing result (a wrong filter, a misbuilt binary, a silent skip
-    # without the UNMET marker) is a FAIL, never a green run.
-    for name in "${required_results[@]}"; do
-        if ! find_passing_result "$name"; then
-            echo "E2E REPORT: FAIL — required test result missing: $name" >&2
-            exit 1
-        fi
-    done
+    # fixture and isolation suites — appears as a real result line in
+    # the captured output. A missing result (a wrong filter, a misbuilt
+    # binary, a silent skip without the UNMET marker) is a FAIL, never a
+    # green run; only results excused by an UNMET-PREREQUISITE skip turn
+    # the run into an UNMET PREREQUISITE with exit 77.
+    verify_results "${required_results[@]}" || exit "$?"
     echo "E2E REPORT: PASS — the kernel WireGuard scenario ran to completion."
 fi

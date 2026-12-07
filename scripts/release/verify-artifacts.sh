@@ -77,15 +77,11 @@ check_machine() {
 }
 check_file() { cmp -s -- "$1" "$2" || fail "content differs: $1 versus $2"; }
 # BEGIN metadata checks
-check_deb_field() {
-  local actual
-  actual=$(dpkg-deb -f "$1" "$2") || fail "cannot query Debian $2: $1"
-  [[ $actual == "$3" ]] || fail "wrong Debian $2: $1"
-}
-check_rpm_field() {
-  local actual
-  actual=$(rpm -qp --qf "$2" "$1") || fail "cannot query RPM metadata: $1"
-  [[ $actual == "$3" ]] || fail "wrong RPM metadata: $1"
+check_field() {
+  local actual expected=$1
+  shift
+  actual=$("$@") || fail "cannot query package metadata: $*"
+  [[ $actual == "$expected" ]] || fail "wrong package metadata: $* (expected '$expected', got '$actual')"
 }
 normalize_paths() {
   awk '{
@@ -108,15 +104,10 @@ reject_path_pattern() {
     *) fail "cannot check package paths: grep exit $rc" ;;
   esac
 }
-check_debian_config_paths() {
-  local paths
-  paths=$(normalize_paths <<< "$1") || fail 'cannot normalize Debian paths'
-  reject_path_pattern "$paths" '^/etc/wirelogd/(config\.json|wirelogd\.json)(/|$)' 'unexpected Debian live or legacy config payload'
-}
-check_no_local() {
+check_package_paths() {
   local paths
   paths=$(normalize_paths <<< "$1") || fail 'cannot normalize package paths'
-  reject_path_pattern "$paths" '^/usr/local(/|$)' "package contains /usr/local: $2"
+  reject_path_pattern "$paths" "$2" "$3"
 }
 check_rpm_file_metadata() {
   local package=$1 path=$2 mode=${3:-100644}
@@ -174,18 +165,18 @@ for arch in amd64 arm64; do
     else
         printf 'note: %s binary version behavior not executed on %s host\n' "$arch" "$native_arch"
     fi
-    check_deb_field "$deb" Package wirelogd
-    check_deb_field "$deb" Version "$deb_version"
-    check_deb_field "$deb" Architecture "$arch"
-    check_deb_field "$deb" Maintainer 'XLion <xlion@xlion.tw>'
-    check_deb_field "$deb" Homepage 'https://github.com/xlionjuan/wirelogd'
-    check_deb_field "$deb" Description 'Wirelogd is a logging daemon for WireGuard.'
+    check_field wirelogd dpkg-deb -f "$deb" Package
+    check_field "$deb_version" dpkg-deb -f "$deb" Version
+    check_field "$arch" dpkg-deb -f "$deb" Architecture
+    check_field 'XLion <xlion@xlion.tw>' dpkg-deb -f "$deb" Maintainer
+    check_field 'https://github.com/xlionjuan/wirelogd' dpkg-deb -f "$deb" Homepage
+    check_field 'Wirelogd is a logging daemon for WireGuard.' dpkg-deb -f "$deb" Description
     deb_depends=$(dpkg-deb -f "$deb" Depends) || fail 'cannot query Debian dependencies'
     [[ $deb_depends == *passwd* ]] || fail 'Debian dependency passwd missing'
     [[ $deb_depends == *init-system-helpers* ]] || fail 'Debian dependency init-system-helpers missing'
     deb_files=$(dpkg-deb --fsys-tarfile "$deb" | tar -tf -)
-    check_no_local "$deb_files" "$deb"
-    check_debian_config_paths "$deb_files"
+    check_package_paths "$deb_files" '^/usr/local(/|$)' "package contains /usr/local: $deb"
+    check_package_paths "$deb_files" '^/etc/wirelogd/(config\.json|wirelogd\.json)(/|$)' 'unexpected Debian live or legacy config payload'
     deb_metadata=$(dpkg-deb --fsys-tarfile "$deb" | tar --numeric-owner -tvf -)
     check_deb_file_metadata "$deb_metadata" ./usr/bin/wirelogd -rwxr-xr-x
     check_deb_file_metadata "$deb_metadata" ./usr/lib/systemd/system/wirelogd.service
@@ -215,18 +206,18 @@ for arch in amd64 arm64; do
     done
     grep -Fxq 'ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/wirelogd.json' "$d/usr/lib/systemd/system/wirelogd.service" || fail 'incorrect Debian ExecStart'
 
-    check_rpm_field "$rpmfile" '%{NAME}' wirelogd
-    check_rpm_field "$rpmfile" '%{VERSION}-%{RELEASE}' "$rpm_version-1"
-    check_rpm_field "$rpmfile" '%{EPOCHNUM}' 0
-    check_rpm_field "$rpmfile" '%{ARCH}' "$rpmarch"
-    check_rpm_field "$rpmfile" '%{URL}' 'https://github.com/xlionjuan/wirelogd'
-    check_rpm_field "$rpmfile" '%{PACKAGER}' 'XLion <xlion@xlion.tw>'
-    check_rpm_field "$rpmfile" '%{BUILDHOST}' wirelogd
-    check_rpm_field "$rpmfile" '%{LICENSE}' GPLv3
-    check_rpm_field "$rpmfile" '%{SUMMARY}' 'Wirelogd is a logging daemon for WireGuard.'
-    check_rpm_field "$rpmfile" '%{DESCRIPTION}' 'Wirelogd is a logging daemon for WireGuard.'
+    check_field wirelogd rpm -qp --qf '%{NAME}' "$rpmfile"
+    check_field "$rpm_version-1" rpm -qp --qf '%{VERSION}-%{RELEASE}' "$rpmfile"
+    check_field 0 rpm -qp --qf '%{EPOCHNUM}' "$rpmfile"
+    check_field "$rpmarch" rpm -qp --qf '%{ARCH}' "$rpmfile"
+    check_field 'https://github.com/xlionjuan/wirelogd' rpm -qp --qf '%{URL}' "$rpmfile"
+    check_field 'XLion <xlion@xlion.tw>' rpm -qp --qf '%{PACKAGER}' "$rpmfile"
+    check_field wirelogd rpm -qp --qf '%{BUILDHOST}' "$rpmfile"
+    check_field GPLv3 rpm -qp --qf '%{LICENSE}' "$rpmfile"
+    check_field 'Wirelogd is a logging daemon for WireGuard.' rpm -qp --qf '%{SUMMARY}' "$rpmfile"
+    check_field 'Wirelogd is a logging daemon for WireGuard.' rpm -qp --qf '%{DESCRIPTION}' "$rpmfile"
     rpm_files=$(rpm -qpl "$rpmfile")
-    check_no_local "$rpm_files" "$rpmfile"
+    check_package_paths "$rpm_files" '^/usr/local(/|$)' "package contains /usr/local: $rpmfile"
     check_rpm_file_metadata "$rpmfile" /etc/wirelogd/wirelogd.json
     check_rpm_file_metadata "$rpmfile" /usr/lib/systemd/system/wirelogd.service
     check_rpm_file_metadata "$rpmfile" /usr/lib/sysusers.d/wirelogd.conf

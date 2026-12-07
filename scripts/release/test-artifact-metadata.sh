@@ -6,24 +6,27 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 # shellcheck disable=SC1090
 source <(awk '/^# BEGIN metadata checks$/ {copy=1; next} /^# END metadata checks$/ {copy=0} copy' "$root/scripts/release/verify-artifacts.sh")
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-command -v check_debian_config_paths >/dev/null || { echo 'missing Debian config path check' >&2; exit 1; }
-command -v check_rpm_file_metadata >/dev/null || { echo 'missing RPM file metadata check' >&2; exit 1; }
+command -v check_field >/dev/null || fail 'missing package field check'
+command -v check_package_paths >/dev/null || fail 'missing package path check'
+command -v check_rpm_file_metadata >/dev/null || fail 'missing RPM file metadata check'
 
 expect_ok() { if ! ( "$@" ) >/dev/null 2>&1; then echo "unexpected rejection: $*" >&2; exit 1; fi; }
 expect_bad() { if ( "$@" ) >/dev/null 2>&1; then echo "unexpected acceptance: $*" >&2; exit 1; fi; }
 
-expect_ok check_debian_config_paths $'./usr/share/wirelogd/config.json\n./usr/bin/wirelogd'
-expect_bad check_debian_config_paths './etc/wirelogd/config.json'
-expect_bad check_debian_config_paths './etc/wirelogd/wirelogd.json'
-expect_bad check_debian_config_paths './etc/wirelogd/config.json/'
-expect_bad check_debian_config_paths './etc/wirelogd/config.json/child'
-expect_bad check_debian_config_paths './etc/wirelogd/wirelogd.json/'
-expect_bad check_debian_config_paths './etc/wirelogd/wirelogd.json/child'
-expect_bad check_debian_config_paths './etc/wirelogd/./config.json'
-expect_bad check_debian_config_paths './etc/wirelogd/x/../config.json'
-expect_bad check_no_local './usr/./local/bin/wirelogd' fixture
-expect_ok check_debian_config_paths './etc/wirelogd/config.json.backup'
-expect_ok check_debian_config_paths './etc/wirelogd/config.json.backup/child'
+deb_config_pattern='^/etc/wirelogd/(config\.json|wirelogd\.json)(/|$)'
+usr_local_pattern='^/usr/local(/|$)'
+expect_ok check_package_paths $'./usr/share/wirelogd/config.json\n./usr/bin/wirelogd' "$deb_config_pattern" fixture
+expect_bad check_package_paths './etc/wirelogd/config.json' "$deb_config_pattern" fixture
+expect_bad check_package_paths './etc/wirelogd/wirelogd.json' "$deb_config_pattern" fixture
+expect_bad check_package_paths './etc/wirelogd/config.json/' "$deb_config_pattern" fixture
+expect_bad check_package_paths './etc/wirelogd/config.json/child' "$deb_config_pattern" fixture
+expect_bad check_package_paths './etc/wirelogd/wirelogd.json/' "$deb_config_pattern" fixture
+expect_bad check_package_paths './etc/wirelogd/wirelogd.json/child' "$deb_config_pattern" fixture
+expect_bad check_package_paths './etc/wirelogd/./config.json' "$deb_config_pattern" fixture
+expect_bad check_package_paths './etc/wirelogd/x/../config.json' "$deb_config_pattern" fixture
+expect_bad check_package_paths './usr/./local/bin/wirelogd' "$usr_local_pattern" fixture
+expect_ok check_package_paths './etc/wirelogd/config.json.backup' "$deb_config_pattern" fixture
+expect_ok check_package_paths './etc/wirelogd/config.json.backup/child' "$deb_config_pattern" fixture
 
 # Mock the rpm query output, including missing, duplicated, and altered entries.
 # The extracted verifier helper invokes this function indirectly.
@@ -64,7 +67,7 @@ rpm_fixture=$'/usr/lib/sysusers.d/wirelogd.conf\troot\troot\t100644'
 expect_ok check_rpm_file_metadata fixture.rpm "$path"
 rpm_fixture=$'/usr/lib/sysusers.d/wirelogd.conf\troot\troot\t100666'
 expect_bad check_rpm_file_metadata fixture.rpm "$path"
-command -v check_deb_file_metadata >/dev/null || { echo 'missing Debian file metadata check' >&2; exit 1; }
+command -v check_deb_file_metadata >/dev/null || fail 'missing Debian file metadata check'
 path=./usr/lib/systemd/system/wirelogd.service
 deb_fixture='-rw-r--r-- 0/0 123 2026-01-01 00:00 ./usr/lib/systemd/system/wirelogd.service'
 expect_ok check_deb_file_metadata "$deb_fixture" "$path"
@@ -88,10 +91,10 @@ expect_bad check_deb_file_metadata 'drwx------ 0/0 0 2026-01-01 00:00 ./usr/shar
 
 # Ensure expected stdout does not mask failed queries and grep errors.
 dpkg-deb() { printf '%s\n' wirelogd; return 2; }
-expect_bad check_deb_field fixture.deb Package wirelogd
+expect_bad check_field wirelogd dpkg-deb -f fixture.deb Package
 rpm() { printf '%s\n' wirelogd; return 2; }
-expect_bad check_rpm_field fixture.rpm '%{NAME}' wirelogd
+expect_bad check_field wirelogd rpm -qp --qf '%{NAME}' fixture.rpm
 grep() { return 2; }
-expect_bad check_debian_config_paths './usr/bin/wirelogd'
-expect_bad check_no_local './usr/bin/wirelogd' fixture
+expect_bad check_package_paths './usr/bin/wirelogd' "$deb_config_pattern" fixture
+expect_bad check_package_paths './usr/bin/wirelogd' "$usr_local_pattern" fixture
 printf '%s\n' 'artifact metadata fixture tests passed'

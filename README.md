@@ -1,7 +1,7 @@
 # Wirelogd
 
 Wirelogd is a logging daemon for WireGuard. Since WireGuard itself does not log
-the state of its peers (and since it is UDP based so there is no concept of
+the state of its peers (and, being UDP based, it has no concept of
 "connection state"), Wirelogd relies on the latest completed handshake to
 audit peer activity. The kernel records a handshake time only once a
 handshake completes, and RX/TX traffic counters do not participate in any
@@ -14,12 +14,10 @@ traffic the handshake should be renewed every 2 minutes, so routine rekeys
 are suppressed: only the first observation of a valid handshake and a
 handshake that follows a gap longer than the configured suppression
 threshold (default 300 seconds) are reported as audit events.
-The first snapshot after startup only establishes the baselines, so a handshake
-already present then is not reported as a first observation.
 
 Audit records are written to the daemon's standard output as JSON Lines, one
 JSON object per line. [Audit events](docs/audit-events.md) documents the full record
-schema, worked examples taken from real output, and the migration guide
+schema, worked examples, and the migration guide
 from the old JSON format. The record below shows the full shape; its
 values are the unit tests' assertion values (`events_test.go`), chosen to
 exercise every field rather than captured from a live run:
@@ -78,8 +76,8 @@ peers without an interruption record; completeness is not guaranteed.
   an audit write can fail.
 - **Snapshot fields.** `endpoint_observed` and `allowed_ips` come from the
   current round's `Devices()` response, not necessarily from the handshake
-  moment. `observed_at` is sampled after `Devices()` succeeds; it is not the
-  exact time the kernel obtained the endpoint.
+  moment; the field notes in [Audit events](docs/audit-events.md#peer_handshake_observed)
+  cover the `observed_at` sampling too.
 - **Disappearing peers.** A peer absent from three consecutive successful
   snapshots loses its state — failed queries do not count as absences.
   When the peer reappears, a valid handshake already present in that
@@ -132,7 +130,7 @@ Usage of ./wirelogd:
 ```
 
 With the packaged unit's sandboxing in mind for `-log-destination`:
-`ProtectSystem=full` makes `/usr` and `/etc` read-only,
+`ProtectSystem=full` makes `/usr`, `/boot` and `/etc` read-only,
 `PrivateTmp=yes` redirects `/tmp` and `/var/tmp` to per-service
 directories, and `ProtectHome=yes` hides `/home`, `/root` and
 `/run/user`. A file log destination must therefore live somewhere the
@@ -163,12 +161,12 @@ replacement and the unit's `ExecStart` line, so whitespace
 would otherwise corrupt the installation or produce a unit systemd
 rejects, and a `/` or `//bin` prefix resolves into the distribution's
 merged `/usr` tree (`//bin` is `/usr/bin`), writing over or deleting
-package-managed files. The unit's `ProtectHome=yes` and
-`PrivateTmp=yes` also hide `/home`, `/root` and `/run/user` and give
-the service a private `/tmp` and `/var/tmp` (the host's are invisible
-to it), so while a prefix under those trees is accepted, the service
-cannot execute the binary from there — keep source-install prefixes
-under `/usr`, `/opt` or similar trees.
+package-managed files. The unit's sandboxing (see
+[Usage](#usage)) also hides `/home`, `/root` and `/run/user` and gives
+the service a private `/tmp` and `/var/tmp`, so while a prefix under
+those trees is accepted, the service cannot execute the binary from
+there — keep source-install prefixes under `/usr`, `/opt` or similar
+trees.
 
 The supported `/usr` prefix overlaps the Debian package's executable,
 manual page and sample configuration paths. Installing there can overwrite
@@ -246,13 +244,14 @@ denies the start by design).
 
 Upgrades from the old layout — whose live configuration lived in
 `/etc/wirelogd/config.json` as a regular package file — migrate that
-file to `/etc/wirelogd/wirelogd.json`: the preinst stages a copy under
-`/var/lib/wirelogd` while the old file still exists (the unpack of the
-new version deletes the old path, with no new package file written in
-its place), and the postinst lands the staged copy only when no live
-configuration exists, keeping the file's own permissions and
-ownership. If the unpack fails, the postrm `abort-upgrade` discards
-the stage and a retry re-captures the old file as it is then, so a
+file to `/etc/wirelogd/wirelogd.json`: the preinst stages the old file — with
+its directory metadata — as a private archive under
+`/var/lib/.wirelogd-config-migration-v1` while the old file still
+exists (the unpack of the new version deletes the old path, with no
+new package file written in its place), and the postinst lands the
+staged copy only when no live configuration exists, keeping the
+file's own permissions and ownership. The stage survives an aborted
+upgrade and a retry re-captures the old file as it is then, so a
 half-finished upgrade never shadows edits the administrator made in
 the meantime; an administrator-provided live file always wins. The
 packaged sample under `/usr/share` refreshes on every upgrade; the
@@ -323,12 +322,11 @@ Audit records always go to stdout as JSON Lines; general logs follow
 stream separation, filtering and deployment responsibilities.
 
 Under systemd, `journalctl -u wirelogd.service -f -o cat` prints unit
-messages, including non-audit messages. Select records by `event` and
-`schema_version`. Journald's `LineMax=` (default 48 KiB) can split a long
-record across messages, losing audit records if fragments are skipped.
-Monitor and handle unparseable messages as possible fragments or lost
-records; do not silently discard them. Configure the limit and collection
-strategy for the largest expected records; see [journald.conf(5)](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html).
+messages, including non-audit messages. Journald's `LineMax=` (default
+48 KiB) can split a long record across messages, losing audit records
+if fragments are skipped; record selection, fragment handling and the
+collection strategy are covered in the destinations and modes notes
+([journald.conf(5)](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html)).
 
 ## Security notes
 

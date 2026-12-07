@@ -116,10 +116,6 @@ below shows the unit tests' assertion values:
 {"schema_version":1,"event":"observation_resumed","observed_at":"2025-01-01T00:03:00Z"}
 ```
 
-Together the two example records above read as: a query failed at
-`00:02:00`, monitoring was interrupted, and the first successful snapshot
-afterwards resumed it at `00:03:00`.
-
 ## Field policy
 
 Records contain only the fields listed above. Wirelogd's own audit,
@@ -133,23 +129,18 @@ key, endpoint, allowed CIDRs and handshake timestamp.
 Failed queries get the same exclusion at their boundary: the
 `observation_interrupted` record and the general log's
 `WireGuard query failed` line both carry the fixed classification
-`query_failed`, never the error text — Wirelogd's own logs and audit
-records do not include that error text. Wirelogd therefore does not record
+`query_failed`, never the error text. Wirelogd therefore does not record
 why a query failed; diagnose the query with `wg` itself.
 
 One environment variable can defeat the exclusion in practice: a
 non-empty `NLDEBUG` enables the netlink debugger underneath the
-WireGuard query, defaulting to level 1; the level can be overridden.
-Level 1 or higher can write raw netlink payloads to standard error,
-while `NLDEBUG=level=0` suppresses the message dumps. WireGuard
-device dumps can carry the interface private key and peer preshared
-keys. Never set `NLDEBUG` on a production daemon, and treat any output
-produced with it as secret-bearing: restrict access, destroy it, and
-do not forward it to the journal or a log shipper. The shipped unit
-removes `NLDEBUG` from the service environment with
-`UnsetEnvironment=NLDEBUG` (#26); a process started outside that unit
-gets no such guarantee. The dependency baseline (#25) records the
-hazard.
+WireGuard query, and level 1 or higher can write raw netlink payloads —
+which can carry the interface private key and peer preshared keys — to
+standard error, while `NLDEBUG=level=0` suppresses the message dumps.
+Never set `NLDEBUG` on a production daemon, and treat any output
+produced with it as secret-bearing; the [security notes in the
+README](../README.md#security-notes) carry the full hazard treatment
+(#25, #26).
 
 ## Write failures
 
@@ -277,18 +268,18 @@ The first release replaces that output (#23):
   empty handshake to a valid one (including after a reset), reports
   `first_observed_handshake`. An `after_handshake_gap` event requires a
   gap longer than the suppression threshold, but that alone does not
-  guarantee an event: a timestamp previously selected for an event and still
-  retained for that peer is deduplicated, including after a backwards
-  timestamp rebases the comparison. Selection precedes the stdout write,
-  so a failed write can leave an event missing without a later retry. The
-  first snapshot after startup only establishes the baselines, so a
-  handshake already visible there
-  produces no handshake event. The baseline can still produce a future
-  timestamp anomaly or an observation-resumed diagnostic after failures;
-  routine rekeys within the threshold are likewise suppressed. Inactivity
-  transitions are no longer inferred: the last recorded `handshake_at` is the last
-  handshake that met the audit conditions and was written, not the
-  peer's latest handshake.
+  guarantee an event: a timestamp previously selected for an event and
+  still retained for that peer is deduplicated, including after a
+  backwards timestamp rebases the comparison. Selection precedes the
+  stdout write, so a failed write can leave an event missing without a
+  later retry. The first snapshot after startup only establishes the
+  baselines, so a handshake already visible there produces no handshake
+  event. The baseline can still produce a future timestamp anomaly or an
+  observation-resumed diagnostic after failures; routine rekeys within
+  the threshold are likewise suppressed. Inactivity transitions are no
+  longer inferred: the last recorded `handshake_at` is the last handshake
+  that met the audit conditions and was written, not the peer's latest
+  handshake.
 - Field mapping: `peer.interface` maps to `interface`;
   `peer.public_key` to `peer_public_key`; `peer.endpoint` to
   `endpoint_observed`; `peer.allowed_ips` to `allowed_ips` (an array of

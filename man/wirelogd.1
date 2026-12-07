@@ -98,7 +98,8 @@ when absent and never overwritten, so re-installing or upgrading
 preserves it; an installation from the old layout, whose live
 configuration was /etc/wirelogd/config.json, has that file copied to the
 new path when absent, keeping its permissions and ownership. On Debian
-upgrade the old file is staged before unpack removes the old path
+upgrade the old file is staged as a private archive under /var/lib
+before unpack removes the old path
 
 .PP
 /usr/share/wirelogd/config.json

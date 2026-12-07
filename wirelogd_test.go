@@ -199,10 +199,9 @@ func TestConfigDurations(t *testing.T) {
 			threshold: time.Duration(maxDurationSeconds) * time.Second,
 		},
 		{
-			name:      "negative threshold within bounds",
-			cfg:       wirelogdConfig{Refresh: 5, Timeout: -300},
-			refresh:   5 * time.Second,
-			threshold: -300 * time.Second,
+			name: "negative threshold",
+			cfg:  wirelogdConfig{Refresh: 5, Timeout: -300},
+			err:  true,
 		},
 		{
 			name: "zero refresh",
@@ -249,6 +248,17 @@ func TestConfigDurations(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("negative threshold error names the offending value", func(t *testing.T) {
+		t.Parallel()
+		_, _, err := configDurations(wirelogdConfig{Refresh: 5, Timeout: -300})
+		if err == nil {
+			t.Fatal("configDurations accepted a negative suppression threshold")
+		}
+		if !strings.Contains(err.Error(), "handshake suppression threshold") {
+			t.Errorf("error = %v, want it to name the suppression threshold", err)
+		}
+	})
 }
 
 func TestRunStartupVersionNeedsNoDestination(t *testing.T) {

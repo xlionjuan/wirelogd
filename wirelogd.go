@@ -38,11 +38,10 @@ const (
 	// bound, so it is a startup error instead.
 	minRefreshSeconds = 1
 
-	// maxDurationSeconds is the largest magnitude, in seconds, any
+	// maxDurationSeconds is the largest value, in seconds, any
 	// configured duration may have: converting it to time.Duration
-	// must not overflow int64 in either direction, or the value would
-	// wrap and silently flip the interval or the suppression
-	// threshold.
+	// must not overflow int64, or the value would wrap and silently
+	// flip the interval or the suppression threshold.
 	maxDurationSeconds = int64(^uint64(0)>>1) / int64(time.Second)
 )
 
@@ -149,17 +148,19 @@ func applyFlagOverrides(cfg, flags wirelogdConfig, passed func(string) bool) wir
 
 // configDurations validates the configured polling interval and
 // suppression threshold and returns them as durations. Both values are
-// bounded so their nanosecond conversion cannot overflow int64 in
-// either direction and silently flip the configured duration; the
-// polling interval must also be at least one second, because a smaller
-// value would spin the loop with no bound.
+// bounded above so their nanosecond conversion cannot overflow int64
+// and silently flip the configured duration; the polling interval must
+// also be at least one second, because a smaller value would spin the
+// loop with no bound, and the suppression threshold must not be
+// negative, because any gap would exceed a negative threshold and
+// suppress nothing.
 func configDurations(cfg wirelogdConfig) (refresh, threshold time.Duration, err error) {
 	if int64(cfg.Refresh) < minRefreshSeconds || int64(cfg.Refresh) > maxDurationSeconds {
 		return 0, 0, fmt.Errorf("refresh interval %d seconds is out of range (minimum %d, maximum %d)",
 			cfg.Refresh, minRefreshSeconds, maxDurationSeconds)
 	}
-	if cfg.Timeout > maxDurationSeconds || cfg.Timeout < -maxDurationSeconds {
-		return 0, 0, fmt.Errorf("handshake suppression threshold %d seconds is out of range (maximum %d in either direction)",
+	if cfg.Timeout < 0 || cfg.Timeout > maxDurationSeconds {
+		return 0, 0, fmt.Errorf("handshake suppression threshold %d seconds is out of range (minimum 0, maximum %d)",
 			cfg.Timeout, maxDurationSeconds)
 	}
 	return time.Duration(cfg.Refresh) * time.Second, time.Duration(cfg.Timeout) * time.Second, nil

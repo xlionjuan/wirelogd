@@ -83,10 +83,12 @@ network and mount namespaces are available: a known unavailable
 prerequisite is reported as `UNMET PREREQUISITE` and skipped, not
 counted as verified, while unexpected probe errors and any later helper
 or guard failures fail. The kernel scenario's scratch-interface probe
-classifies the same way: permission failures, a leftover probe
-interface and a kernel without full WireGuard support are unmet
-prerequisites; an unexpected `ip` failure fails the scenario with its
-reason.
+classifies the same way: permission failures and a kernel without full
+WireGuard support are unmet prerequisites, while a stale probe
+interface from an interrupted run (`RTNETLINK answers: File exists`) is
+environment pollution, not a missing prerequisite — a collision fails
+the scenario with its reason. An unexpected `ip` failure fails the
+scenario with its reason.
 
 This is protection against accidental misuse, not a security boundary:
 a malicious same-privilege actor controlling the launcher or descriptor
@@ -119,7 +121,10 @@ unprivileged namespace probe is classified, not swallowed: a missing
 `unshare` (which also disqualifies the sudo path) or a known
 permission-family failure falls through to the controlled-only
 fallback, while an unexpected probe failure is a `FAIL` that keeps the
-probe's original exit status. In full mode with no privilege path, the
+probe's original exit status. The probe's message is compared in the C
+locale (`LC_ALL=C` on the probe command, mirroring the Go probes), so a
+localized `unshare` message on a non-English system classifies the same
+way. In full mode with no privilege path, the
 controlled-only fallback runs without verbose output and exits 77 only
 if it succeeds; a failure keeps its own status. For a non-root smoke
 run, if unprivileged namespaces are unavailable, the runner exits 77

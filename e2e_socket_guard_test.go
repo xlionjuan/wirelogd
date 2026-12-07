@@ -29,7 +29,10 @@ func TestE2ESocketIsolationGuard(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = mnt.Close() }()
-		if err := syscall.Fstat(int(mnt.Fd()), &current); err != nil || e2eSameNetns(parent, current) {
+		if err := syscall.Fstat(int(mnt.Fd()), &current); err != nil {
+			t.Fatalf("stat the current mount namespace: %v", err)
+		}
+		if e2eSameNetns(parent, current) {
 			t.Fatal("socket regression requires a different mount namespace")
 		}
 		if err := os.MkdirAll("/var/run/wireguard", 0o755); err != nil {

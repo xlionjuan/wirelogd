@@ -210,6 +210,10 @@ report_fail() {
 #   199  — an unexpected probe failure; the caller must report FAIL
 #          with the ORIGINAL exit status, never a skip or UNMET.
 #
+# The probe invocation carries LC_ALL=C: unshare's failure messages are
+# localized, and the permission-family patterns below must match on any
+# system locale (the Go probes set LC_ALL=C the same way).
+#
 # e2e_probe_original_status carries that original status to the caller.
 e2e_probe_original_status=0
 e2e_probe_unpriv_namespaces() {
@@ -217,7 +221,7 @@ e2e_probe_unpriv_namespaces() {
         return 2
     fi
     local message probe_status=0
-    message=$(unshare --user --map-root-user --net --mount --propagation unchanged true 2>&1) || probe_status=$?
+    message=$(LC_ALL=C unshare --user --map-root-user --net --mount --propagation unchanged true 2>&1) || probe_status=$?
     if [ "$probe_status" -eq 0 ]; then
         return 0
     fi

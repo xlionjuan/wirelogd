@@ -346,10 +346,12 @@ func e2eSkipUnmet(t *testing.T, format string, args ...any) {
 }
 
 // e2eProbeFailureKnown reports whether a failed scratch-interface probe
-// is a known environment limitation: a permission failure, a leftover
-// probe interface, or a kernel without (full) WireGuard support. Those
-// are unmet prerequisites. Anything else is an unexpected probe failure
-// and must FAIL, never skip or report UNMET.
+// is a known environment limitation: a permission failure, or a kernel
+// without (full) WireGuard support. Those are unmet prerequisites.
+// Anything else is an unexpected probe failure and must FAIL, never
+// skip or report UNMET — including RTNETLINK's "File exists": a stale
+// probe interface from an interrupted run is environment pollution,
+// not a missing prerequisite, so a collision fails with its reason.
 func e2eProbeFailureKnown(err error) bool {
 	if err == nil {
 		return false
@@ -360,7 +362,6 @@ func e2eProbeFailureKnown(err error) bool {
 		"Permission denied",
 		"Operation not supported",
 		"No such device",
-		"File exists",
 	} {
 		if strings.Contains(message, marker) {
 			return true
@@ -402,8 +403,9 @@ func e2eRequireKernelWireGuard(t *testing.T) *wgctrl.Client {
 	// Capability probe: create and delete one scratch interface. The
 	// name may already be in use — a failed add never deletes an
 	// interface this run did not create, which could be anything else
-	// carrying the probe name (review T1); the message says how to clear
-	// a leftover from an interrupted run instead.
+	// carrying the probe name (review T1); a stale probe interface from
+	// an interrupted run is environment pollution, so a collision fails
+	// with its reason instead of being called an unmet prerequisite.
 	const probe = "wge2eprobe"
 	created, err := e2eProbe(func(op string) error {
 		if op == "add" {
@@ -740,23 +742,34 @@ func (d *e2eDaemon) readAudit() (e2eAudit, error) {
 	return parseAuditStream(data), nil
 }
 
-// waitAudit polls the audit stream until cond accepts it, and returns
-// the last parse either way: the caller turns a rejected result into
-// a failure with the full stream in the message.
+// waitAudit polls the audit stream until cond accepts it, and fails
+// with the last parse when the deadline passes first. Per-poll read
+// errors are never swallowed: the last one is carried into the failure
+// message, because a stream that never satisfied the condition with
+// "0 audit records" and no hint why is a dead end (review).
 func (d *e2eDaemon) waitAudit(t *testing.T, timeout time.Duration, cond func(e2eAudit) bool) e2eAudit {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	var last e2eAudit
+	var lastErr error
 	for {
 		read, err := d.readAudit()
 		if err == nil {
 			last = read
+			lastErr = nil
 			if cond(last) {
 				return last
 			}
+		} else {
+			lastErr = err
 		}
 		if !time.Now().Before(deadline) {
-			return last
+			if lastErr != nil {
+				t.Fatalf("the audit stream never satisfied the condition within %s; the last read failed: %v\nlast parse:\n%s%s",
+					timeout, lastErr, last.describe(), d.diagnosticsTail())
+			}
+			t.Fatalf("the audit stream never satisfied the condition within %s\nlast parse:\n%s%s",
+				timeout, last.describe(), d.diagnosticsTail())
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
@@ -885,9 +898,10 @@ func e2eDaemonBinary(t *testing.T) string {
 }
 
 // TestE2EProbeFailureClassification pins the kernel probe's failure
-// classification: a known environment limitation (permission, collision,
-// missing kernel feature) is an unmet prerequisite, while an unexpected
-// failure is a FAIL, never a skip.
+// classification: a known environment limitation (permission, missing
+// kernel feature) is an unmet prerequisite, while an unexpected failure
+// is a FAIL, never a skip — a stale probe interface (RTNETLINK's
+// "File exists") is environment pollution, so it FAILs with its reason.
 func TestE2EProbeFailureClassification(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -896,7 +910,9 @@ func TestE2EProbeFailureClassification(t *testing.T) {
 	}{
 		{"permission-denied", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: Operation not permitted"), true},
 		{"permission-denied-generic", errors.New("cannot create: Permission denied"), true},
-		{"leftover-probe-interface", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: File exists"), true},
+		// Environment pollution, not a missing prerequisite: a stale
+		// probe interface must FAIL with its reason.
+		{"leftover-probe-interface", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: File exists"), false},
 		{"missing-kernel-module", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: Operation not supported"), true},
 		{"missing-device", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: No such device"), true},
 		{"unexpected", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: cgroup controller wedged: banana"), false},
@@ -907,6 +923,29 @@ func TestE2EProbeFailureClassification(t *testing.T) {
 				t.Fatalf("e2eProbeFailureKnown(%v) = %t, want %t", tc.err, got, tc.wantKnown)
 			}
 		})
+	}
+}
+
+// TestE2EWaitAuditDeadlineDiagnostics pins the audit polling helper's
+// deadline failure: a poll window that expires must fail with the last
+// parse AND, when the reads were failing, the last read error — never a
+// bare "0 audit records" with no hint why (review).
+func TestE2EWaitAuditDeadlineDiagnostics(t *testing.T) {
+	if os.Getenv("E2E_WAIT_AUDIT_DEADLINE_CHILD") == "1" {
+		// The audit file sits under a directory that does not exist,
+		// so every poll read fails until the deadline.
+		d := &e2eDaemon{auditPath: filepath.Join(t.TempDir(), "missing-dir", "audit.jsonl")}
+		d.waitAudit(t, 300*time.Millisecond, func(e2eAudit) bool { return false })
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestE2EWaitAuditDeadlineDiagnostics$")
+	cmd.Env = append(os.Environ(), "E2E_WAIT_AUDIT_DEADLINE_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("a poll window that expired with failing reads must fail the test, output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "the last read failed") || !strings.Contains(string(out), "no such file or directory") {
+		t.Fatalf("the deadline failure must surface the last read error, output:\n%s", out)
 	}
 }
 

@@ -105,7 +105,16 @@ if [ "$last" = "true" ]; then
     case ${E2E_FAKE_UNSHARE_PROBE:-ok} in
         ok) exit 0 ;;
         denied)
-            echo 'unshare: unshare failed: Operation not permitted' >&2
+            # Locale-aware like the real unshare: kernel failure
+            # messages are localized, so a permission failure on a
+            # non-English system does not match the English patterns
+            # unless the probe is compared in the C locale.
+            case ${LC_ALL:-C} in
+                C|POSIX)
+                    echo 'unshare: unshare failed: Operation not permitted' >&2 ;;
+                *)
+                    echo 'unshare: unshare fehlgeschlagen: Operation nicht erlaubt' >&2 ;;
+            esac
             exit 1 ;;
         unknown)
             echo 'unshare: helper crashed unexpectedly' >&2
@@ -448,6 +457,34 @@ func TestE2ERunnerClassification(t *testing.T) {
 		}
 		if strings.Contains(string(data), "-test.v") {
 			t.Fatalf("the controlled-only fallback must not use verbose output, args:\n%s", data)
+		}
+	})
+
+	t.Run("a permission probe failure classifies the same way on a localized system", func(t *testing.T) {
+		arglog := filepath.Join(t.TempDir(), "args.txt")
+		t.Setenv("E2E_FAKE_SUITE_ARGLOG", arglog)
+		// unshare's failure messages are localized: the stub prints the
+		// permission failure in German under any non-C locale, as a real
+		// unshare would on a de_DE system. The runner must compare the
+		// probe's output in the C locale — mirroring the Go probes — so
+		// the classification is locale-independent and this falls through
+		// to the fallback, never an unexpected-probe-failure FAIL.
+		t.Setenv("LC_ALL", "de_DE.UTF-8")
+		out, status := runRunner(t, runnerCase{
+			canned:       controlledOnlyOutput(),
+			unshareProbe: "denied",
+			sudoStatus:   1,
+		})
+		assertReport(t, out, status, 77, "E2E REPORT: UNMET PREREQUISITE")
+		if strings.Contains(out, "unexpected namespace probe failure") {
+			t.Fatalf("a localized permission failure must not classify as unexpected:\n%s", out)
+		}
+		data, err := os.ReadFile(arglog)
+		if err != nil {
+			t.Fatalf("the fallback suite did not run: %v", err)
+		}
+		if !strings.Contains(string(data), "TestE2EControlledEdgeCases") {
+			t.Fatalf("the fallback did not run the controlled-only suite, args:\n%s", data)
 		}
 	})
 

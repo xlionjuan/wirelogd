@@ -34,7 +34,7 @@ One handshake worth auditing.
 | `peer_public_key` | Peer public key in base64. |
 | `handshake_at` | The kernel's handshake timestamp at full precision. |
 | `observed_at` | When the snapshot reporting the handshake was taken. |
-| `endpoint_observed` | The peer's endpoint at observation time, UDP address form (IPv6 stays bracketed). Omitted when the peer has no endpoint. |
+| `endpoint_observed` | The peer's endpoint at observation time, UDP address form (IPv6 stays bracketed). For an IPv6 link-local endpoint the zone/scope ID cannot be recovered — wgctrl-go discards it — so the field alone does not identify the interface the address is scoped to. Omitted when the peer has no endpoint. |
 | `allowed_ips` | The peer's allowed networks as complete CIDR strings, prefix length included. Omitted when the peer has none. |
 | `after_observation_gap` | `true` when failed queries happened between the previous successful snapshot and this one. Omitted when false. |
 
@@ -101,6 +101,21 @@ Failed queries get the same exclusion at their boundary: the
 in any output. Wirelogd therefore does not record why a query failed;
 diagnose the query with `wg` itself.
 
+### NLDEBUG
+
+The exclusions above hold for wirelogd's own output. The netlink
+package underneath wgctrl reads the `NLDEBUG` environment variable of
+its own: when it is set, that package logs raw kernel responses
+straight to standard error — and the kernel's WireGuard GET response
+can carry the interface private key and peer preshared keys — before
+wgctrl decodes them and before the snapshot projection can exclude
+them. No setting in wirelogd (`-debug` included) can intercept or
+filter that output. Wirelogd therefore fails closed: it refuses to
+start when `NLDEBUG` is set, with an error that points at this
+section. Unset `NLDEBUG` in the daemon's environment (the systemd
+unit's `Environment=`, or the deployment equivalent) to run wirelogd;
+this is a deployment requirement, not a configuration option.
+
 ## Write failures
 
 A record that cannot be written — for example when stdout is closed,
@@ -155,9 +170,20 @@ keep draining stdout.
   the shared stream — including the start of the next audit record.
   Consumers who need every stdout line parseable should send the
   general log elsewhere with `-log-destination syslog` or a file
-  path.
+  path. The sharing has one limit in the other direction, which the
+  audit writer cannot repair either: when a failed audit write's
+  newline patch fails too, the audit writer holds back its own
+  records, but the general log keeps writing — the general log line
+  that follows is appended to the residual half line, so that one
+  general log line is glued onto the bad line and a line-oriented
+  consumer loses it (see Write failures).
 - `-log-destination syslog` or a file path: general log lines go there
-  and stdout carries only audit records.
+  and stdout carries only audit records. The file and stdout must be
+  different destinations: if stdout is redirected to the very file
+  the general log has open for appending, the two writers hold
+  independent file descriptors and write at independent offsets, so
+  an audit write can overwrite general log content while both writes
+  report success. Point them at different files.
 - `-log-format text` turns the general log lines into non-JSON
   text; audit records stay JSON Lines. Under the default
   `-log-destination stdout` the shared stream then mixes text log

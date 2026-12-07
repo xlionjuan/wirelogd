@@ -101,6 +101,15 @@ func TestHandshakeEventRecord(t *testing.T) {
 	handshakeAt := time.Date(2025, 1, 1, 8, 1, 30, 123456789, taipei)
 	observedAt := time.Date(2025, 1, 1, 8, 1, 35, 987654321, taipei)
 
+	// The serialized event, reason and diagnostic values are the
+	// consumer contract documented in docs/audit-events.md: they are
+	// pinned with literal expectations, so renaming an implementation
+	// constant cannot silently change the output consumers parse.
+	wantReason := map[handshakeReason]string{
+		reasonFirstObservedHandshake: "first_observed_handshake",
+		reasonAfterHandshakeGap:      "after_handshake_gap",
+	}
+
 	for _, reason := range []handshakeReason{reasonFirstObservedHandshake, reasonAfterHandshakeGap} {
 		t.Run(string(reason), func(t *testing.T) {
 			t.Parallel()
@@ -134,8 +143,8 @@ func TestHandshakeEventRecord(t *testing.T) {
 				"handshake_at", "observed_at", "endpoint_observed", "allowed_ips",
 				"after_observation_gap",
 			)
-			assertStringField(t, record, "event", eventPeerHandshakeObserved)
-			assertStringField(t, record, "reason", string(reason))
+			assertStringField(t, record, "event", "peer_handshake_observed")
+			assertStringField(t, record, "reason", wantReason[reason])
 			assertStringField(t, record, "interface", "wg0")
 			assertStringField(t, record, "peer_public_key", event.PublicKey)
 			assertNumberField(t, record, "schema_version", "1")
@@ -233,11 +242,12 @@ func TestPeerHandshakeAnomalyRecord(t *testing.T) {
 	observedAt := time.Date(2025, 1, 1, 0, 6, 0, 0, time.UTC)
 
 	tests := []struct {
-		name          string
-		diagnostic    handshakeDiagnostic
-		wantKeys      []string
-		wantHandshake string // "" means the key is absent
-		wantBaseline  string // "" means the key is absent
+		name           string
+		diagnostic     handshakeDiagnostic
+		wantKeys       []string
+		wantDiagnostic string // the serialized diagnostic value
+		wantHandshake  string // "" means the key is absent
+		wantBaseline   string // "" means the key is absent
 	}{
 		{
 			name: "backwards timestamp reports both timestamps",
@@ -253,8 +263,9 @@ func TestPeerHandshakeAnomalyRecord(t *testing.T) {
 				"schema_version", "event", "diagnostic", "interface",
 				"peer_public_key", "handshake_at", "baseline_at", "observed_at",
 			},
-			wantHandshake: "2025-01-01T00:00:00.5Z",
-			wantBaseline:  "2025-01-01T00:05:00Z",
+			wantDiagnostic: "backwards_timestamp",
+			wantHandshake:  "2025-01-01T00:00:00.5Z",
+			wantBaseline:   "2025-01-01T00:05:00Z",
 		},
 		{
 			name: "future timestamp without a prior baseline omits baseline_at",
@@ -270,7 +281,8 @@ func TestPeerHandshakeAnomalyRecord(t *testing.T) {
 				"schema_version", "event", "diagnostic", "interface",
 				"peer_public_key", "handshake_at", "observed_at",
 			},
-			wantHandshake: "2025-01-01T00:07:00.25Z",
+			wantDiagnostic: "future_timestamp",
+			wantHandshake:  "2025-01-01T00:07:00.25Z",
 		},
 		{
 			name: "handshake reset reports the replaced baseline only",
@@ -286,7 +298,8 @@ func TestPeerHandshakeAnomalyRecord(t *testing.T) {
 				"schema_version", "event", "diagnostic", "interface",
 				"peer_public_key", "baseline_at", "observed_at",
 			},
-			wantBaseline: "2025-01-01T00:05:00Z",
+			wantDiagnostic: "handshake_reset",
+			wantBaseline:   "2025-01-01T00:05:00Z",
 		},
 	}
 
@@ -302,8 +315,8 @@ func TestPeerHandshakeAnomalyRecord(t *testing.T) {
 			record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
 			assertRecordKeys(t, record, tt.wantKeys...)
 			assertNumberField(t, record, "schema_version", "1")
-			assertStringField(t, record, "event", eventPeerHandshakeAnomaly)
-			assertStringField(t, record, "diagnostic", string(tt.diagnostic.Kind))
+			assertStringField(t, record, "event", "peer_handshake_anomaly")
+			assertStringField(t, record, "diagnostic", tt.wantDiagnostic)
 			assertStringField(t, record, "interface", "wg0")
 			assertStringField(t, record, "peer_public_key", "pubA")
 
@@ -372,7 +385,7 @@ func TestObservationRecords(t *testing.T) {
 		record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
 		assertRecordKeys(t, record, "schema_version", "event", "observed_at", "error")
 		assertNumberField(t, record, "schema_version", "1")
-		assertStringField(t, record, "event", eventObservationInterrupted)
+		assertStringField(t, record, "event", "observation_interrupted")
 		assertStringField(t, record, "observed_at", "2025-01-01T00:02:00Z")
 		assertUTCTimestamp(t, record, "observed_at", at)
 		// The error field is a fixed classification, never the query
@@ -401,7 +414,7 @@ func TestObservationRecords(t *testing.T) {
 		record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
 		assertRecordKeys(t, record, "schema_version", "event", "observed_at")
 		assertNumberField(t, record, "schema_version", "1")
-		assertStringField(t, record, "event", eventObservationResumed)
+		assertStringField(t, record, "event", "observation_resumed")
 		assertStringField(t, record, "observed_at", "2025-01-01T00:03:00Z")
 		assertUTCTimestamp(t, record, "observed_at", at)
 	})
@@ -437,10 +450,10 @@ func TestEventWriterLines(t *testing.T) {
 		event string
 		call  func() error
 	}{
-		{eventObservationResumed, func() error { return audit.writeObservationResumed(anomaly.ObservedAt) }},
-		{eventPeerHandshakeAnomaly, func() error { return audit.writePeerHandshakeAnomaly(anomaly) }},
-		{eventPeerHandshakeObserved, func() error { return audit.writeHandshakeEvent(handshake) }},
-		{eventObservationInterrupted, func() error {
+		{"observation_resumed", func() error { return audit.writeObservationResumed(anomaly.ObservedAt) }},
+		{"peer_handshake_anomaly", func() error { return audit.writePeerHandshakeAnomaly(anomaly) }},
+		{"peer_handshake_observed", func() error { return audit.writeHandshakeEvent(handshake) }},
+		{"observation_interrupted", func() error {
 			return audit.writeObservationInterrupted(anomaly.ObservedAt)
 		}},
 	}
@@ -477,7 +490,7 @@ func TestEventWriterWriteFailure(t *testing.T) {
 		event string
 		call  func() error
 	}{
-		{eventPeerHandshakeObserved, func() error {
+		{"peer_handshake_observed", func() error {
 			return audit.writeHandshakeEvent(handshakeEvent{
 				Interface:   "wg0",
 				PublicKey:   "pubA",
@@ -486,16 +499,16 @@ func TestEventWriterWriteFailure(t *testing.T) {
 				ObservedAt:  at,
 			})
 		}},
-		{eventPeerHandshakeAnomaly, func() error {
+		{"peer_handshake_anomaly", func() error {
 			return audit.writePeerHandshakeAnomaly(handshakeDiagnostic{
 				Interface: "wg0", PublicKey: "pubA",
 				Kind: diagnosticHandshakeReset, ObservedAt: at,
 			})
 		}},
-		{eventObservationInterrupted, func() error {
+		{"observation_interrupted", func() error {
 			return audit.writeObservationInterrupted(at)
 		}},
-		{eventObservationResumed, func() error { return audit.writeObservationResumed(at) }},
+		{"observation_resumed", func() error { return audit.writeObservationResumed(at) }},
 	}
 	for _, c := range calls {
 		t.Run(c.event, func(t *testing.T) {
@@ -544,7 +557,7 @@ func TestEventWriterShortWriteKeepsNextRecordOnItsOwnLine(t *testing.T) {
 
 	// The record after the failure is a complete line of its own.
 	record := decodeAuditLine(t, lines[1])
-	assertStringField(t, record, "event", eventObservationResumed)
+	assertStringField(t, record, "event", "observation_resumed")
 
 	// The first line is the failed record's truncated prefix: not
 	// valid JSON, so a consumer skips one bad line and nothing else.
@@ -591,7 +604,7 @@ func TestReportAuditWrite(t *testing.T) {
 		t.Fatalf("report %q is not one newline-terminated line", out)
 	}
 	line := strings.TrimSuffix(out, "\n")
-	if !strings.Contains(line, eventObservationInterrupted) {
+	if !strings.Contains(line, "observation_interrupted") {
 		t.Errorf("report %q does not name the record kind", line)
 	}
 	if !strings.Contains(line, writeErr.Error()) {
@@ -631,7 +644,7 @@ func TestFailedAuditWriteKeepsLaterRecordsFlowing(t *testing.T) {
 		t.Errorf("report has %d lines, want the single failed-write line: %q", got, report.String())
 	}
 	record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
-	assertStringField(t, record, "event", eventObservationResumed)
+	assertStringField(t, record, "event", "observation_resumed")
 }
 
 // scriptedWriter takes one scriptedWrite per Write call, standing in
@@ -736,7 +749,7 @@ func TestEventWriterDegradedHoldsRecordsUntilBoundaryRestored(t *testing.T) {
 	// The record written after recovery starts on the new line the
 	// boundary write created and parses on its own.
 	record := decodeAuditLine(t, lines[1])
-	assertStringField(t, record, "event", eventObservationResumed)
+	assertStringField(t, record, "event", "observation_resumed")
 	assertUTCTimestamp(t, record, "observed_at", at3)
 
 	// The record held back while the boundary was broken never
@@ -778,7 +791,7 @@ func TestEventWriterZeroByteFailureLeavesNoBlankLine(t *testing.T) {
 		t.Fatalf("got %d lines, want exactly the one successful record and no blank line: %q", len(lines), out)
 	}
 	record := decodeAuditLine(t, lines[0])
-	assertStringField(t, record, "event", eventObservationResumed)
+	assertStringField(t, record, "event", "observation_resumed")
 	assertUTCTimestamp(t, record, "observed_at", at2)
 }
 
@@ -848,7 +861,7 @@ func TestQueryFailureSamplesObservedAtBeforeGeneralLog(t *testing.T) {
 	}
 
 	record := decodeAuditLine(t, strings.TrimSpace(buf.String()))
-	assertStringField(t, record, "event", eventObservationInterrupted)
+	assertStringField(t, record, "event", "observation_interrupted")
 	raw, ok := record["observed_at"].(string)
 	if !ok {
 		t.Fatalf("observed_at = %#v, want an RFC 3339 string", record["observed_at"])

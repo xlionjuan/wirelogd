@@ -62,6 +62,13 @@ func main() {
 	// Parse the flags defined in init
 	flag.Parse()
 
+	// Fail closed on the netlink package's debug switch before any
+	// WireGuard query can run (docs/audit-events.md, "NLDEBUG").
+	if err := refuseNetlinkDebug(os.Getenv); err != nil {
+		fmt.Fprintln(os.Stderr, "wirelogd: "+err.Error())
+		os.Exit(1)
+	}
+
 	// Read config file
 	if configFile != "" {
 		if data, errRead := os.ReadFile(configFile); errRead == nil {
@@ -206,6 +213,31 @@ func main() {
 		// wait
 		time.Sleep(time.Duration(config.Refresh) * time.Second)
 	}
+}
+
+// netlinkDebugEnv is the debug switch of the mdlayher/netlink package
+// underneath wgctrl. When it is set, that package logs raw kernel
+// responses straight to standard error — and the kernel's WireGuard
+// GET response can carry the interface private key and peer preshared
+// keys — before wgctrl decodes them and before the snapshot projection
+// can exclude key material. Nothing in wirelogd can intercept or
+// filter that output, whatever -debug and the destination settings
+// say (docs/audit-events.md, "NLDEBUG").
+const netlinkDebugEnv = "NLDEBUG"
+
+// refuseNetlinkDebug returns the startup error that fails closed when
+// the netlink package's debug switch is set in the environment: raw
+// Netlink responses would reach standard error ahead of every
+// exclusion rule the daemon applies to its own output, so the daemon
+// must not start. env is passed so tests can drive the check without
+// touching the process environment.
+func refuseNetlinkDebug(env func(string) string) error {
+	if env(netlinkDebugEnv) != "" {
+		return fmt.Errorf(
+			"refusing to start: %s is set; the netlink package would write raw kernel responses, which can carry WireGuard key material, to standard error before the snapshot projection can exclude them — unset %s in the daemon environment to run wirelogd (see docs/audit-events.md, NLDEBUG)",
+			netlinkDebugEnv, netlinkDebugEnv)
+	}
+	return nil
 }
 
 // notifyStopSignals installs the daemon's stop-signal handling and

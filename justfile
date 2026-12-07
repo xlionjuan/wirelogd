@@ -2,7 +2,7 @@
 #
 # Common commands:
 #   just           - run the default recipe (test)
-#   just verify    - full pipeline: deps, fmt-check, vet, lint, mod-tidy,
+#   just verify    - full pipeline: mod-tidy, deps, fmt-check, vet, lint,
 #                    build, test, vulncheck
 #   just clean     - remove build artifacts
 #
@@ -272,10 +272,6 @@ install prefix=prefix:
         fi
         sync -- "$config_dir" /etc
     )
-    # A pre-existing wirelogd group or account must not break the
-    # install: ensure both halves exist independently. A lone group
-    # would make useradd --user-group fail, a lone account would leave
-    # the unit's Group= unresolved.
     # Do not replace the executable or unit until configuration validation
     # and publication have succeeded.
     # Prepare the executable privately before the late configuration check.
@@ -343,6 +339,10 @@ install prefix=prefix:
         rm -- "$retired/config" "$retired/wirelogd-source-migration-v1"
         rmdir -- "$retired"
     fi
+    # A pre-existing wirelogd group or account must not break the
+    # install: ensure both halves exist independently. A lone group
+    # would make useradd --user-group fail, a lone account would leave
+    # the unit's Group= unresolved.
     if ! getent group wirelogd >/dev/null 2>&1; then
         groupadd --system wirelogd
     fi

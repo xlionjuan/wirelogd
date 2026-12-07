@@ -15,11 +15,8 @@ check() {
   command=$(printf '%s\n' "$script" | grep -F "$source_pattern")
   # Execute only known artifact commands, never arbitrary recipe text.
   case "$command" in
-    "install -Dm644 man/wirelogd.1 \"\$prefix/share/man/man1/wirelogd.1\""|\
     "install -D -T -m 0644 man/wirelogd.1 \"\$prefix/share/man/man1/wirelogd.1\""|\
-    "install -Dm644 contrib/config.json \"\$prefix/share/wirelogd/config.json\""|\
     "install -D -T -m 0644 contrib/config.json \"\$prefix/share/wirelogd/config.json\""|\
-    "install -Dm755 \"\$binary_tmp\" \"\$prefix/bin/wirelogd\""|\
     "install -D -T -m 0755 \"\$binary_tmp\" \"\$prefix/bin/wirelogd\"") ;;
     *) printf 'unexpected artifact command: %s\n' "$command" >&2; exit 1 ;;
   esac

@@ -79,6 +79,7 @@ release-snapshot:
 
 # Verify artifacts from a separate release or snapshot build.
 release-verify dist="dist":
+    bash scripts/release/test-artifact-metadata.sh
     bash scripts/release/verify-artifacts.sh {{ quote(dist) }}
 
 # Build first, then inspect the resulting artifacts, without nesting just.

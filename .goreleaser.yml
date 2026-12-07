@@ -56,7 +56,7 @@ nfpms:
       buildhost: "wirelogd"
     contents:
       - src: "contrib/wirelogd.service"
-        dst: "/lib/systemd/system/wirelogd.service"
+        dst: "/usr/lib/systemd/system/wirelogd.service"
         packager: "deb"
         file_info: &content_info
           mtime: "{{ .CommitDate }}"

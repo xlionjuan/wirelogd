@@ -4,7 +4,8 @@ set -e
 
 # This explicit invocation is required even on RPM versions that only emit
 # sysusers virtual provides. The package must require systemd-sysusers.
-/usr/bin/systemd-sysusers /usr/lib/sysusers.d/wirelogd.conf
+# A basename lets sysusers honor an administrator's same-name override.
+/usr/bin/systemd-sysusers wirelogd.conf
 getent passwd wirelogd >/dev/null
 getent group wirelogd >/dev/null
 

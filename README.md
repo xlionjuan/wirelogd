@@ -144,7 +144,10 @@ under `/usr/local/bin`. RPM installs the live configuration at
 not enable or start the service. Debian first-install behavior differs as
 explained below. These are configuration and script intentions, not a claim
 that GoReleaser artifacts or installation and upgrade behavior have been
-verified in a real release.
+verified in a real release. The package metadata in `.goreleaser.yml` sets
+name `wirelogd`, homepage `https://github.com/xlionjuan/wirelogd`,
+maintainer `XLion <xlion@xlion.tw>`, license `GPLv3`, and description
+`Wirelogd is a logging daemon for WireGuard.`
 
 The release workflow builds non-publishing snapshots for pull requests and
 pushes to `main`. A stable `vMAJOR.MINOR.PATCH` tag runs a separate tagged
@@ -154,10 +157,30 @@ official release, the owner must arrange protected tags and trusted workflow
 provenance and review the #26, #27 and #28 integration results. See
 `docs/agents/verification.md` for the release procedure and prerequisites.
 
+### RPM package
+
+The RPM installs the unit under `/usr/lib/systemd/system` and uses
+`systemd-sysusers` for the service account, honoring a same-name
+`/etc/sysusers.d/wirelogd.conf` override. The post-install check fails if
+that account or group is absent. The live config is marked `config|noreplace`:
+RPM preserves locally modified config content and may leave an `.rpmnew` file
+when the packaged config changes. Owner, group and mode are not guaranteed to
+remain locally modified. Inspect and reconcile `.rpmnew` when present.
+
+The RPM does not automatically migrate `/etc/wirelogd/config.json`. If that
+legacy path exists but `/etc/wirelogd/wirelogd.json` does not, installation
+stops before unpacking; reconcile the configuration securely before retrying.
+On first install the RPM neither enables nor starts the service. An upgrade
+only attempts to restart an already-running service and does not change its
+enablement. On final removal it attempts to stop and disable the service;
+when systemd is not PID 1 those manager operations are skipped, so an offline
+installation or removal may leave enablement links for an administrator to
+inspect. The scripts tolerate manager command failures.
+
 ### Debian package
 
 The Debian package ships the executable to `/usr/bin/wirelogd`, the unit
-to `/lib/systemd/system/wirelogd.service`, the manual page to
+to `/usr/lib/systemd/system/wirelogd.service`, the manual page to
 `/usr/share/man/man1/wirelogd.1` and the sample configuration to
 `/usr/share/wirelogd/config.json`. The post-install script creates the
 `wirelogd` system account and its group, adopting a pre-existing account

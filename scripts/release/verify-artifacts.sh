@@ -73,20 +73,74 @@ check_sum() {
 }
 check_machine() {
     local binary=$1 machine=$2
-    readelf -h "$binary" | grep -Eq "Machine:[[:space:]]*${machine}[[:space:]]*$" || fail "wrong ELF architecture: $binary"
+    readelf -h "$binary" | grep -E "Machine:[[:space:]]*${machine}[[:space:]]*$" >/dev/null || fail "wrong ELF architecture: $binary"
 }
 check_file() { cmp -s -- "$1" "$2" || fail "content differs: $1 versus $2"; }
-check_deb_field() { [[ $(dpkg-deb -f "$1" "$2") == "$3" ]] || fail "wrong Debian $2: $1"; }
-check_rpm_field() { [[ $(rpm -qp --qf "$2" "$1") == "$3" ]] || fail "wrong RPM metadata: $1"; }
+# BEGIN metadata checks
+check_deb_field() {
+  local actual
+  actual=$(dpkg-deb -f "$1" "$2") || fail "cannot query Debian $2: $1"
+  [[ $actual == "$3" ]] || fail "wrong Debian $2: $1"
+}
+check_rpm_field() {
+  local actual
+  actual=$(rpm -qp --qf "$2" "$1") || fail "cannot query RPM metadata: $1"
+  [[ $actual == "$3" ]] || fail "wrong RPM metadata: $1"
+}
+normalize_paths() {
+  awk '{
+    n=split($0,parts,"/"); depth=0
+    for (i=1;i<=n;i++) {
+      if (parts[i]=="" || parts[i]==".") continue
+      if (parts[i]=="..") { if (depth>0) depth--; continue }
+      stack[++depth]=parts[i]
+    }
+    path=""; for (i=1;i<=depth;i++) path=path "/" stack[i]
+    print path
+  }'
+}
+reject_path_pattern() {
+  local paths=$1 pattern=$2 message=$3 rc=0
+  grep -Eq "$pattern" <<< "$paths" || rc=$?
+  case $rc in
+    0) fail "$message" ;;
+    1) return 0 ;;
+    *) fail "cannot check package paths: grep exit $rc" ;;
+  esac
+}
+check_debian_config_paths() {
+  local paths
+  paths=$(normalize_paths <<< "$1") || fail 'cannot normalize Debian paths'
+  reject_path_pattern "$paths" '^/etc/wirelogd/(config\.json|wirelogd\.json)(/|$)' 'unexpected Debian live or legacy config payload'
+}
+check_no_local() {
+  local paths
+  paths=$(normalize_paths <<< "$1") || fail 'cannot normalize package paths'
+  reject_path_pattern "$paths" '^/usr/local(/|$)' "package contains /usr/local: $2"
+}
+check_rpm_file_metadata() {
+  local package=$1 path=$2 mode=${3:-100644}
+  rpm -qp --qf '[%{FILENAMES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILEMODES:octal}\n]' "$package" |
+    awk -F '\t' -v path="$path" -v mode="$mode" '$1 == path {count++; if ($2 != "root" || $3 != "root" || $4 != mode) bad=1} END {exit !(count == 1 && !bad)}' \
+    || fail "wrong RPM owner, group or mode: $path"
+}
+check_deb_file_metadata() {
+  local listing=$1 path=$2 mode=${3:--rw-r--r--}
+  awk -v path="$path" -v mode="$mode" '
+    function norm(s, a,n,i,d,stack,out) {
+      n=split(s,a,"/"); d=0
+      for(i=1;i<=n;i++) { if(a[i]=="" || a[i]==".") continue; if(a[i]=="..") {if(d>0)d--; continue} stack[++d]=a[i] }
+      out=""; for(i=1;i<=d;i++) out=out "/" stack[i]; return out
+    }
+    norm($6)==norm(path) {count++; if ($1 != mode || $2 != "0/0") bad=1}
+    END {exit !(count == 1 && !bad)}' <<< "$listing" \
+    || fail "wrong Debian owner, group or mode: $path"
+}
+# END metadata checks
 check_executable_mode() {
     local entry=$1 label=$2
     [[ $entry != *$'\n'* && $entry =~ ^-..x..x..x([[:space:]]|$) ]] \
         || fail "binary is not executable by owner, group and others: $label"
-}
-check_no_local() {
-    if grep -Eq '^\.?/?usr/local(/|$)' <<< "$1"; then
-        fail "package contains /usr/local: $2"
-    fi
 }
 
 for arch in amd64 arm64; do
@@ -125,19 +179,33 @@ for arch in amd64 arm64; do
     check_deb_field "$deb" Architecture "$arch"
     check_deb_field "$deb" Maintainer 'XLion <xlion@xlion.tw>'
     check_deb_field "$deb" Homepage 'https://github.com/xlionjuan/wirelogd'
-    [[ $(dpkg-deb -f "$deb" Depends) == *passwd* ]] || fail 'Debian dependency passwd missing'
-    [[ $(dpkg-deb -f "$deb" Depends) == *init-system-helpers* ]] || fail 'Debian dependency init-system-helpers missing'
+    check_deb_field "$deb" Description 'Wirelogd is a logging daemon for WireGuard.'
+    deb_depends=$(dpkg-deb -f "$deb" Depends) || fail 'cannot query Debian dependencies'
+    [[ $deb_depends == *passwd* ]] || fail 'Debian dependency passwd missing'
+    [[ $deb_depends == *init-system-helpers* ]] || fail 'Debian dependency init-system-helpers missing'
     deb_files=$(dpkg-deb --fsys-tarfile "$deb" | tar -tf -)
     check_no_local "$deb_files" "$deb"
-    deb_binary=$(dpkg-deb --fsys-tarfile "$deb" | tar -tvf - ./usr/bin/wirelogd)
-    check_executable_mode "$deb_binary" "$deb"
+    check_debian_config_paths "$deb_files"
+    deb_metadata=$(dpkg-deb --fsys-tarfile "$deb" | tar --numeric-owner -tvf -)
+    check_deb_file_metadata "$deb_metadata" ./usr/bin/wirelogd -rwxr-xr-x
+    check_deb_file_metadata "$deb_metadata" ./usr/lib/systemd/system/wirelogd.service
+    check_deb_file_metadata "$deb_metadata" ./usr/share/wirelogd/config.json
+    check_deb_file_metadata "$deb_metadata" ./usr/share/man/man1/wirelogd.1
+    check_deb_file_metadata "$deb_metadata" ./usr/share/licenses/wirelogd/LICENSE
+    for dir in usr usr/bin usr/lib usr/lib/systemd usr/lib/systemd/system usr/share usr/share/wirelogd usr/share/man usr/share/man/man1 usr/share/licenses usr/share/licenses/wirelogd; do
+        check_deb_file_metadata "$deb_metadata" "./$dir/" drwxr-xr-x
+    done
+    deb_control_metadata=$(dpkg-deb --ctrl-tarfile "$deb" | tar --numeric-owner -tvf -)
+    for script in preinst postinst postrm; do
+        check_deb_file_metadata "$deb_control_metadata" "./$script" -rwxr-xr-x
+    done
     mkdir -p -- "$work/deb-$arch" "$work/deb-control-$arch" "$work/rpm-$arch"
     dpkg-deb -x "$deb" "$work/deb-$arch"
     dpkg-deb -e "$deb" "$work/deb-control-$arch"
     d=$work/deb-$arch
     check_file "$d/usr/bin/wirelogd" "$work/archive-$arch"
     check_machine "$d/usr/bin/wirelogd" "$machine"
-    check_file "$d/lib/systemd/system/wirelogd.service" "$root/contrib/wirelogd.service"
+    check_file "$d/usr/lib/systemd/system/wirelogd.service" "$root/contrib/wirelogd.service"
     check_file "$d/usr/share/wirelogd/config.json" "$root/contrib/config.json"
     check_file "$d/usr/share/man/man1/wirelogd.1" "$root/man/wirelogd.1"
     check_file "$d/usr/share/licenses/wirelogd/LICENSE" "$root/LICENSE"
@@ -145,7 +213,7 @@ for arch in amd64 arm64; do
     for pair in preinst:preinstall postinst:postinstall postrm:postremove; do
         check_file "$work/deb-control-$arch/${pair%%:*}" "$root/contrib/${pair##*:}-deb.sh"
     done
-    grep -Fxq 'ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/wirelogd.json' "$d/lib/systemd/system/wirelogd.service" || fail 'incorrect Debian ExecStart'
+    grep -Fxq 'ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/wirelogd.json' "$d/usr/lib/systemd/system/wirelogd.service" || fail 'incorrect Debian ExecStart'
 
     check_rpm_field "$rpmfile" '%{NAME}' wirelogd
     check_rpm_field "$rpmfile" '%{VERSION}-%{RELEASE}' "$rpm_version-1"
@@ -154,12 +222,17 @@ for arch in amd64 arm64; do
     check_rpm_field "$rpmfile" '%{URL}' 'https://github.com/xlionjuan/wirelogd'
     check_rpm_field "$rpmfile" '%{PACKAGER}' 'XLion <xlion@xlion.tw>'
     check_rpm_field "$rpmfile" '%{BUILDHOST}' wirelogd
+    check_rpm_field "$rpmfile" '%{LICENSE}' GPLv3
+    check_rpm_field "$rpmfile" '%{SUMMARY}' 'Wirelogd is a logging daemon for WireGuard.'
+    check_rpm_field "$rpmfile" '%{DESCRIPTION}' 'Wirelogd is a logging daemon for WireGuard.'
     rpm_files=$(rpm -qpl "$rpmfile")
     check_no_local "$rpm_files" "$rpmfile"
-    rpm_binary=$(rpm -qp --qf '[%{FILENAMES} %{FILEMODES:perms}\n]' "$rpmfile" | awk '$1 == "/usr/bin/wirelogd" {print $2}')
-    check_executable_mode "$rpm_binary" "$rpmfile"
-    rpm -qp --requires "$rpmfile" | grep -Fxq systemd-sysusers || fail 'RPM dependency systemd-sysusers missing'
-    rpm -qp --requires "$rpmfile" | grep -Fxq /usr/bin/getent || fail 'RPM dependency /usr/bin/getent missing'
+    check_rpm_file_metadata "$rpmfile" /etc/wirelogd/wirelogd.json
+    check_rpm_file_metadata "$rpmfile" /usr/lib/systemd/system/wirelogd.service
+    check_rpm_file_metadata "$rpmfile" /usr/lib/sysusers.d/wirelogd.conf
+    check_rpm_file_metadata "$rpmfile" /usr/bin/wirelogd 100755
+    rpm -qp --requires "$rpmfile" | grep -Fx systemd-sysusers >/dev/null || fail 'RPM dependency systemd-sysusers missing'
+    rpm -qp --requires "$rpmfile" | grep -Fx /usr/bin/getent >/dev/null || fail 'RPM dependency /usr/bin/getent missing'
     rpm -qp --qf '[%{FILENAMES} %{FILEFLAGS}\n]' "$rpmfile" | awk '$1 == "/etc/wirelogd/wirelogd.json" && $2 % 2 == 1 && int($2 / 16) % 2 == 1 {found=1} END {exit !found}' || fail 'RPM config is not config|noreplace'
     for pair in PREIN:preinstall POSTIN:postinstall PREUN:preremove POSTUN:postremove; do
         actual=$(rpm -qp --qf "%{${pair%%:*}}" "$rpmfile")

@@ -72,8 +72,13 @@ it builds a non-publishing snapshot, then inspects the actual tar.gz, deb and
 rpm artifacts for Linux amd64 and arm64. `just release-verify` inspects an
 existing `dist` without rebuilding. The verifier checks SHA-256 checksums,
 ELF architecture and original executable modes, package metadata, absence of
-`/usr/local` payloads, service, configuration and maintainer
-scripts. It compares the full commit in `metadata.json` with HEAD, and checks
+`/usr/local` payloads and Debian live/legacy config payloads, Debian unit and
+sample owner/group/mode, RPM config, unit and sysusers owner/group/mode, and
+RPM binary owner/group/mode, as well as file content and maintainer scripts.
+Run `bash scripts/release/test-artifact-metadata.sh` for isolated helper tests;
+the RPM query output is mocked, and Debian metadata uses listing fixtures.
+These tests do not replace inspection of real packages. The full verifier
+compares the full commit in `metadata.json` with HEAD, and checks
 its version against filenames and Debian/RPM version fields. Only stable
 release versions and the default snapshot template are supported; other
 versions fail closed. It runs the native-architecture binary with `-version`
@@ -119,7 +124,9 @@ the recipes themselves) on the narrowest surface that changed:
 
 - `shellcheck` over every maintainer script
   (`contrib/preinstall-deb.sh`, `contrib/postinstall-deb.sh`,
-  `contrib/postremove-deb.sh`), plus a POSIX shell syntax check
+  `contrib/postremove-deb.sh`, `contrib/preinstall-rpm.sh`,
+  `contrib/postinstall-rpm.sh`, `contrib/preremove-rpm.sh`,
+  `contrib/postremove-rpm.sh`), plus a POSIX shell syntax check
   (`dash -n`) over those scripts and the `install`/`uninstall` shebang
   recipes. just renders `--dry-run` output on **stderr**, not stdout —
   piping stdout to `dash -n` validates an empty string and proves
@@ -152,12 +159,21 @@ the recipes themselves) on the narrowest surface that changed:
   `$prefix/share/man/man1/wirelogd.1`).
 - Exercise the Debian package in a disposable container with the layout
   `.goreleaser.yml` produces (executable in `/usr/bin`, unit in
-  `/lib/systemd/system`, sample in `/usr/share/wirelogd/config.json`,
+  `/usr/lib/systemd/system`, sample in `/usr/share/wirelogd/config.json`,
   preinst and postinst from contrib): install on a clean system without
   `/etc/wireguard`, `setfacl` or a pre-existing `wirelogd` account, then
   upgrade over it with a modified `/etc/wirelogd/wirelogd.json` and
   confirm the live configuration survives while the packaged sample
   refreshes.
+- Exercise RPM clean install and upgrade separately: confirm a same-name
+  `/etc/sysusers.d/wirelogd.conf` override is honored, and a missing account
+  or group causes the postinstall check to fail. Check that an edited live
+  config content survives, and separately test an upgrade after changing only
+  its mode to `0640` (check whether package metadata restores `0644`); verify
+  that an old-layout-only config stops the preinstall for
+  administrator reconciliation, and that enabled/disabled and running/stopped
+  service states are preserved on upgrade. Test final removal separately from
+  upgrade; confirm the service is stopped and disabled only on final removal.
 - Exercise the upgrade from the old layout: install a package that
   still ships `/etc/wirelogd/config.json` as a regular file with the
   old unit reading it, edit that file (for example `timeout: 999`), then

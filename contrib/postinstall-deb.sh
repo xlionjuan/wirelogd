@@ -107,6 +107,7 @@ trusted_file() {
 }
 
 config_dir=/etc/wirelogd
+legacy=$config_dir/config.json
 live=$config_dir/wirelogd.json
 
 unpack_stage() {
@@ -183,9 +184,15 @@ publish_migration() (
   candidate=$ready/wirelogd/config.json
   # A preserved symlink into the old package's removed file cannot serve
   # the configuration. Keep both the symlink and archive for recovery.
-  if [ -L "$live" ] && target=$(realpath -m -- "$live") \
-    && [ "$target" = "$config_dir/config.json" ] && [ ! -f "$live" ]; then
-    fail "$live points to the removed legacy configuration; restore its target or reconcile $pending securely before retrying"
+  # The resolution status is explicit: a failing realpath must not be
+  # mistaken for an unrelated target that the preserve path may keep.
+  if [ -L "$live" ]; then
+    if ! target=$(realpath -m -- "$live"); then
+      fail "cannot resolve $live; recover it securely before retrying"
+    fi
+    if [ "$target" = "$config_dir/config.json" ] && [ ! -f "$live" ]; then
+      fail "$live points to the removed legacy configuration; restore its target or reconcile $pending securely before retrying"
+    fi
   fi
   if ! exists "$ready"; then
     if exists "$live"; then
@@ -222,6 +229,15 @@ publish_migration() (
   rm -- "$candidate" "$ready/$marker"
   rmdir -- "$ready/wirelogd" "$ready"
 )
+
+# An administrator's full override or drop-in whose ExecStart still
+# references the legacy configuration makes the restart fail with a
+# missing file once the legacy path is gone: detect it so configure can
+# stop before enabling, starting or restarting the service.
+check_legacy_unit_override() {
+  systemctl --system cat wirelogd.service 2>/dev/null |
+    grep -qF -- "$legacy"
+}
 
 bootstrap_config() (
   umask 077
@@ -283,6 +299,16 @@ configure)
 
   if [ -d /run/systemd/system ]; then
     systemctl --system daemon-reload >/dev/null || true
+  fi
+
+  # The legacy file is normally gone by now: dpkg's unpack removed it
+  # after the preinst staged it. A unit override or drop-in that still
+  # reads it would make the next restart fail with a missing
+  # configuration and drop the audit service, so stop configure and let
+  # the administrator repoint the override before any start or restart.
+  if [ -d /run/systemd/system ] && [ ! -e "$legacy" ] \
+    && check_legacy_unit_override; then
+    fail "a wirelogd.service override or drop-in still references the removed $legacy; repoint it to $live, then run 'dpkg --configure wirelogd' to retry"
   fi
 
   if [ -z "$2" ]; then

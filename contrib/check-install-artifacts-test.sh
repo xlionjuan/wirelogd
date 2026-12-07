@@ -17,7 +17,8 @@ check() {
   case "$command" in
     "install -D -T -m 0644 man/wirelogd.1 \"\$prefix/share/man/man1/wirelogd.1\""|\
     "install -D -T -m 0644 contrib/config.json \"\$prefix/share/wirelogd/config.json\""|\
-    "install -D -T -m 0755 \"\$binary_tmp\" \"\$prefix/bin/wirelogd\"") ;;
+    "sync -- \"\$binary_tmp\""|\
+    "mv -fT -- \"\$binary_tmp\" \"\$prefix/bin/wirelogd\"") ;;
     *) printf 'unexpected artifact command: %s\n' "$command" >&2; exit 1 ;;
   esac
   cp justfile "$work/protected/$name"
@@ -47,6 +48,9 @@ check() {
     failed=1
   fi
   rm -f "$destination"
+  # A move consumes the staged source; a copy leaves it. Restore it so
+  # the file-symlink case starts from the same staged state.
+  cp contrib/config.json "$binary_tmp"
   cp justfile "$work/protected/$name"
   ln -s "$work/protected/$name" "$destination"
   bad=0

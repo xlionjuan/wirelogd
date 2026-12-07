@@ -115,7 +115,9 @@ root-owned paths writable only by root. When no live file exists, a
 pending Debian migration must be completed or reconciled before source
 installation; the recipe does not replace the executable or unit if
 configuration preparation or the later recheck fails. It prepares the
-executable privately before that recheck and installs it afterwards.
+executable privately before that recheck and publishes it afterwards
+with a same-filesystem rename, so a failed or partial write cannot
+truncate the existing executable.
 An interrupted source migration keeps a
 private publication witness. If the legacy file and that published copy
 differ in content, mode, numeric owner/group or POSIX access ACL on retry,
@@ -127,7 +129,10 @@ tar with POSIX ACL support. The sample itself is refreshed on
 re-install, so new defaults stay visible.
 
 `just uninstall` removes the installed files, including the unit
-file — with or without a running systemd manager. Stopping and
+file — with or without a running systemd manager. File removal
+completes before the final `daemon-reload`: when the manager fails
+that reload, every installed file is already gone and the manager
+error is what the recipe reports. Stopping and
 disabling the service happens only when systemd runs as PID 1:
 without a manager there is nothing to stop or disable, and a wants
 symlink left by an earlier enable may remain on disk under
@@ -175,7 +180,8 @@ exists, including a dangling symlink, configure keeps it and normally
 succeeds, retaining the archive for the administrator to reconcile
 securely. If a symlink resolves to the removed legacy file, configure
 instead stops until its target is restored or the paths are reconciled;
-the symlink and archive remain untouched. An
+the symlink and archive remain untouched, and so does a symlink whose
+resolution itself fails. An
 unrecognized same-name publication object still stops configure without
 changing either object. If the existing directory's access settings differ
 from the archive,
@@ -209,7 +215,15 @@ a stopped service stays stopped, and a disabled but running service
 restarts like any other running service. The maintainer scripts
 tolerate failures of the reload, state-registration and restart steps
 (`|| true`) so a failed helper never fails the configure — confirm the
-running state through the journal after upgrading.
+running state through the journal after upgrading. One configure
+failure is deliberate: when systemd runs as PID 1 and a unit override
+or drop-in still reads `/etc/wirelogd/config.json` while that path no
+longer exists, configure stops with a diagnostic instead of restarting
+the service into a missing-configuration failure. Repoint the override
+to `/etc/wirelogd/wirelogd.json` and run
+`dpkg --configure wirelogd` to complete the upgrade; as long as the
+legacy path still exists, an override referencing it keeps configure
+going, because the service it defines can still start.
 
 Neither installation path requires `/etc/wireguard`, `setfacl` or a
 sudoers rule: the daemon queries the kernel over Netlink as the dedicated

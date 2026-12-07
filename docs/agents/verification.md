@@ -77,7 +77,14 @@ the recipes themselves) on the narrowest surface that changed:
   `sh contrib/check-install-recipe-guard-test.sh`, and
   `sh contrib/check-install-prefix-later-failure-test.sh` for missing
   intermediate components, final destination symlinks, recipe guard
-  wiring and later realpath errors.
+  wiring and later realpath errors, plus
+  `sh contrib/check-install-binary-publish-test.sh` for the atomic
+  executable publication, `sh contrib/check-uninstall-cleanup-test.sh`
+  for uninstall cleanup under a failing manager,
+  `sh contrib/check-migration-realpath-test.sh` for migration symlink
+  resolution failures, and
+  `sh contrib/check-legacy-override-detect-test.sh` for the legacy
+  override detection.
 - Reject the pathological prefixes: `just install 'wire log'`,
   `just install 'a&b'`, `just install ''`, `just install opt/wl`,
   `just install /` and `just install //bin` must all exit 1 with the
@@ -115,7 +122,12 @@ the recipes themselves) on the narrowest surface that changed:
   disabled, inspect each wants-link target (including dangling links), and
   verify the respective enable state and preserved local configuration.
   Test merged `/usr` and, if supported, non-merged layouts; also cover masked
-  and locally overridden units and a split unpack/configure. These are
+  and locally overridden units and a split unpack/configure. A locally
+  overridden unit whose effective definition still reads
+  `/etc/wirelogd/config.json` after that path is removed must make
+  configure stop with a diagnostic before any start or restart; after
+  repointing the override to `/etc/wirelogd/wirelogd.json`,
+  `dpkg --configure wirelogd` completes. These are
   required upgrade checks, not a claim that they have already been run.
 - Break the first unpack attempt on purpose (a helper package that
   owns `/usr/share/wirelogd/config.json` makes dpkg refuse the
@@ -198,7 +210,9 @@ the recipes themselves) on the narrowest surface that changed:
 - Without systemd as PID 1 (a plain container), run `just install`
   then `just uninstall` and confirm the unit file is removed together
   with the other installed files — file cleanup must not depend on a
-  running manager.
+  running manager. With a manager present, a failing `daemon-reload`
+  must still leave every installed file removed, with the manager
+  error reported afterwards.
 - The container exercise builds its `.deb` with `dpkg-deb -b` on a
   tree arranged to mirror `.goreleaser.yml`, so it proves the
   maintainer scripts, the package layout and dpkg's upgrade semantics

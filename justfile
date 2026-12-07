@@ -278,6 +278,9 @@ install prefix=prefix:
     # and publication have succeeded.
     # Prepare the executable privately before the late configuration check.
     # Treat final destinations as files, never as target directories.
+    # Publication is a same-filesystem rename, so a failed or partial
+    # write can only leave the staged copy behind, never a truncated
+    # executable for the existing unit to point at.
     if [ ! -d "$prefix/bin" ]; then
         install -d -m 0755 "$prefix/bin"
     fi
@@ -302,8 +305,10 @@ install prefix=prefix:
             exit 1
         fi
     fi
-    install -D -T -m 0755 "$binary_tmp" "$prefix/bin/{{ binary }}"
-    rm -- "$binary_tmp"
+    # Flush the staged copy before the rename; the rename itself carries
+    # the same executable and mode (0755 from the staging install).
+    sync -- "$binary_tmp"
+    mv -fT -- "$binary_tmp" "$prefix/bin/{{ binary }}"
     rmdir -- "$binary_work"
     trap - 0
     # Render and validate privately on the unit's filesystem before the
@@ -381,15 +386,18 @@ uninstall prefix=prefix:
     # stages it privately and places it with mv -fT): remove it whether
     # or not a manager is running. rm needs no manager, and leaving the
     # unit behind would keep a stale service definition on systems
-    # without one.
+    # without one. File cleanup completes before talking to the manager
+    # again: a failing daemon-reload then leaves a fully uninstalled
+    # prefix behind instead of a half-removed result, and its error is
+    # still what fails the recipe.
     rm -f /etc/systemd/system/wirelogd.service
-    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        systemctl daemon-reload
-        systemctl reset-failed wirelogd.service >/dev/null 2>&1 || true
-    fi
     rm -f "$prefix/bin/{{ binary }}"
     rm -f "$prefix/share/man/man1/wirelogd.1"
     rm -f "$prefix/share/wirelogd/config.json"
     rmdir --ignore-fail-on-non-empty "$prefix/share/wirelogd" \
         "$prefix/share/man/man1" "$prefix/share/man" \
         "$prefix/share" "$prefix/bin" "$prefix" || true
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl reset-failed wirelogd.service >/dev/null 2>&1 || true
+    fi

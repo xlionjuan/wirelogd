@@ -2,7 +2,8 @@ package main
 
 import "flag"
 
-// Check if a flag was provided
+// isFlagPassed reports whether the named flag was explicitly passed on
+// the command line, as opposed to merely holding its default value.
 func isFlagPassed(name string) bool {
 	found := false
 	flag.Visit(func(f *flag.Flag) {

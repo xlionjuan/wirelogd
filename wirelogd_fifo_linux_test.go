@@ -15,11 +15,19 @@ import (
 	"time"
 )
 
-func TestVersionWithClosedStdoutPipe(t *testing.T) {
+// buildWirelogd compiles the package's CLI into a fresh binary for the
+// test and fails t when the build fails.
+func buildWirelogd(t *testing.T) string {
+	t.Helper()
 	binary := filepath.Join(t.TempDir(), "wirelogd")
 	if output, err := exec.Command("go", "build", "-mod=readonly", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v: %s", err, output)
 	}
+	return binary
+}
+
+func TestVersionWithClosedStdoutPipe(t *testing.T) {
+	binary := buildWirelogd(t)
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -60,10 +68,7 @@ func TestPipeWriteWaitNames(t *testing.T) {
 }
 
 func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "wirelogd")
-	if output, err := exec.Command("go", "build", "-mod=readonly", "-o", binary, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build CLI: %v: %s", err, output)
-	}
+	binary := buildWirelogd(t)
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 		t.Run(sig.String(), func(t *testing.T) {
 			reader, writer, err := os.Pipe()
@@ -84,7 +89,7 @@ func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := syscall.SetNonblock(int(writer.Fd()), false); err != nil {
+			if err := syscall.SetNonblock(fd, false); err != nil {
 				t.Fatal(err)
 			}
 			cmd := exec.Command(binary, "-version")
@@ -211,11 +216,7 @@ func TestVersionBlockedStdoutTerminatesOnSignal(t *testing.T) {
 }
 
 func TestCLIStopsDuringFIFOOpen(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "wirelogd")
-	build := exec.Command("go", "build", "-mod=readonly", "-o", binary, ".")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build CLI: %v: %s", err, output)
-	}
+	binary := buildWirelogd(t)
 
 	for _, tt := range []struct {
 		name string

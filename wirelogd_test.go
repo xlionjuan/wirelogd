@@ -38,6 +38,18 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
 
+// discardDefaultLogger replaces the process's default slog logger with a
+// discard handler for the test's duration and restores the previous
+// default when the test finishes: tests that drive logging through the
+// global default must neither write to a real destination nor depend on
+// what any other test left there.
+func discardDefaultLogger(t *testing.T) {
+	t.Helper()
+	prevDefault := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prevDefault) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
 func TestLoadConfigFile(t *testing.T) {
 	t.Parallel()
 
@@ -477,9 +489,7 @@ func TestRunDaemonSignalDuringQuery(t *testing.T) {
 func TestRunDaemonQueuedSignalStopsBeforeFirstPoll(t *testing.T) {
 	// Not parallel: it pins GOMAXPROCS and replaces the default slog
 	// logger.
-	prevDefault := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	defer slog.SetDefault(prevDefault)
+	discardDefaultLogger(t)
 
 	// One P makes the old scheduling window more likely to reproduce,
 	// but does not prevent preemption. The injected opener itself queues
@@ -790,6 +800,36 @@ func TestPollLoopDoesNotOverlapSlowQuery(t *testing.T) {
 	}
 }
 
+// assertHandshakeRecord checks one decoded audit record against the
+// handshake event it should carry: the exact schema key set —
+// after_observation_gap present only when the event carries it — the
+// version, the reason, the peer identity, the endpoint and both
+// timestamps.
+func assertHandshakeRecord(t *testing.T, record map[string]any, want handshakeEvent) {
+	t.Helper()
+	keys := []string{
+		"schema_version", "event", "reason", "interface", "peer_public_key",
+		"handshake_at", "observed_at", "endpoint_observed",
+	}
+	if want.AfterObservationGap {
+		keys = append(keys, "after_observation_gap")
+	}
+	assertRecordKeys(t, record, keys...)
+	assertNumberField(t, record, "schema_version", "1")
+	assertStringField(t, record, "event", eventPeerHandshakeObserved)
+	assertStringField(t, record, "reason", string(want.Reason))
+	assertStringField(t, record, "interface", want.Interface)
+	assertStringField(t, record, "peer_public_key", want.PublicKey)
+	assertStringField(t, record, "endpoint_observed", want.Endpoint)
+	assertUTCTimestamp(t, record, "handshake_at", want.HandshakeAt)
+	assertUTCTimestamp(t, record, "observed_at", want.ObservedAt)
+	if want.AfterObservationGap {
+		if got := record["after_observation_gap"]; got != true {
+			t.Errorf("after_observation_gap = %#v, want true", got)
+		}
+	}
+}
+
 // assertRecoveryAudit checks the two failures, recovery and handshake in order.
 // The handshake belongs to the recovery snapshot only when afterGap is true.
 func assertRecoveryAudit(t *testing.T, audit string, resumedAt, handshakeAt, observedAt time.Time, afterGap bool) {
@@ -804,39 +844,21 @@ func assertRecoveryAudit(t *testing.T, audit string, resumedAt, handshakeAt, obs
 	if len(lines) != len(wantKinds) {
 		t.Fatalf("audit records = %d, want %d: %q", len(lines), len(wantKinds), audit)
 	}
-	for i, want := range wantKinds {
-		record := decodeAuditLine(t, lines[i])
-		assertStringField(t, record, "event", want)
+	records := make([]map[string]any, len(lines))
+	for i, line := range lines {
+		records[i] = decodeAuditLine(t, line)
 	}
-	for _, i := range []int{0, 1} {
-		record := decodeAuditLine(t, lines[i])
+	for i, want := range wantKinds {
+		assertStringField(t, records[i], "event", want)
+	}
+	for _, record := range records[:2] {
 		assertStringField(t, record, "error", auditErrorQueryFailed)
 	}
-	resumedRecord := decodeAuditLine(t, lines[2])
-	assertUTCTimestamp(t, resumedRecord, "observed_at", resumedAt)
+	assertUTCTimestamp(t, records[2], "observed_at", resumedAt)
 
-	event := decodeAuditLine(t, lines[3])
-	keys := []string{
-		"schema_version", "event", "reason", "interface", "peer_public_key",
-		"handshake_at", "observed_at", "endpoint_observed",
-	}
-	if afterGap {
-		keys = append(keys, "after_observation_gap")
-	}
-	assertRecordKeys(t, event, keys...)
-	assertNumberField(t, event, "schema_version", "1")
-	assertStringField(t, event, "event", eventPeerHandshakeObserved)
-	assertStringField(t, event, "reason", string(reasonAfterHandshakeGap))
-	assertStringField(t, event, "interface", ifaceMain)
-	assertStringField(t, event, "peer_public_key", keyA)
-	assertStringField(t, event, "endpoint_observed", testEndpoint)
-	assertUTCTimestamp(t, event, "handshake_at", handshakeAt)
-	assertUTCTimestamp(t, event, "observed_at", observedAt)
-	if afterGap {
-		if got := event["after_observation_gap"]; got != true {
-			t.Errorf("after_observation_gap = %#v, want true", got)
-		}
-	}
+	want := expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, handshakeAt, observedAt)
+	want.AfterObservationGap = afterGap
+	assertHandshakeRecord(t, records[3], want)
 }
 
 func TestPollLoopRetriesFailuresAndResumes(t *testing.T) {
@@ -847,9 +869,7 @@ func TestPollLoopRetriesFailuresAndResumes(t *testing.T) {
 	// restoring an initial default — so pin a discard logger here
 	// instead of depending on shuffle order: the failure path must be
 	// exercisable whatever ran before.
-	prevDefault := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	defer slog.SetDefault(prevDefault)
+	discardDefaultLogger(t)
 
 	const refresh = 100 * time.Millisecond
 
@@ -925,9 +945,7 @@ func TestPollLoopResumesWithExistingBaseline(t *testing.T) {
 	// Not parallel: a real-timer cadence test, and it mutates the
 	// process's default slog logger (see
 	// TestPollLoopRetriesFailuresAndResumes for the reasoning).
-	prevDefault := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	defer slog.SetDefault(prevDefault)
+	discardDefaultLogger(t)
 
 	const refresh = 100 * time.Millisecond
 
@@ -1143,18 +1161,8 @@ func TestPollLoopShutdownWhileQueryInFlight(t *testing.T) {
 	if len(lines) != 1 {
 		t.Fatalf("audit records = %d, want 1: %q", len(lines), auditBuf.String())
 	}
-	event := decodeAuditLine(t, lines[0])
-	assertRecordKeys(t, event,
-		"schema_version", "event", "reason", "interface", "peer_public_key",
-		"handshake_at", "observed_at", "endpoint_observed")
-	assertNumberField(t, event, "schema_version", "1")
-	assertStringField(t, event, "event", eventPeerHandshakeObserved)
-	assertStringField(t, event, "reason", string(reasonAfterHandshakeGap))
-	assertStringField(t, event, "interface", ifaceMain)
-	assertStringField(t, event, "peer_public_key", keyA)
-	assertStringField(t, event, "endpoint_observed", testEndpoint)
-	assertUTCTimestamp(t, event, "handshake_at", qualifying)
-	assertUTCTimestamp(t, event, "observed_at", resumedAt)
+	want := expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, resumedAt)
+	assertHandshakeRecord(t, decodeAuditLine(t, lines[0]), want)
 }
 
 func TestPollLoopStopsBeforeFirstPoll(t *testing.T) {

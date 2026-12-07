@@ -173,6 +173,14 @@ func TestApplyFlagOverrides(t *testing.T) {
 func TestConfigDurations(t *testing.T) {
 	t.Parallel()
 
+	// maxIntSeconds is the largest second count the platform's int can
+	// represent. The refresh field is an int: where int is 64-bit it can
+	// reach and exceed maxDurationSeconds, so both bounds are exercisable;
+	// a 32-bit int cannot represent maxDurationSeconds at all, so only
+	// its own maximum is exercisable for refresh and the int64 overflow
+	// bound is unreachable there.
+	const maxIntSeconds = int64(^uint(0) >> 1)
+
 	tests := []struct {
 		name      string
 		cfg       wirelogdConfig
@@ -193,9 +201,12 @@ func TestConfigDurations(t *testing.T) {
 			threshold: 300 * time.Second,
 		},
 		{
+			// The refresh bound is capped at what the platform's int can
+			// represent: int(maxDurationSeconds) does not compile on 32-bit,
+			// where no int can hold that value.
 			name:      "maximum magnitudes",
-			cfg:       wirelogdConfig{Refresh: int(maxDurationSeconds), Timeout: maxDurationSeconds},
-			refresh:   time.Duration(maxDurationSeconds) * time.Second,
+			cfg:       wirelogdConfig{Refresh: int(min(maxDurationSeconds, maxIntSeconds)), Timeout: maxDurationSeconds},
+			refresh:   time.Duration(min(maxDurationSeconds, maxIntSeconds)) * time.Second,
 			threshold: time.Duration(maxDurationSeconds) * time.Second,
 		},
 		{
@@ -211,11 +222,6 @@ func TestConfigDurations(t *testing.T) {
 		{
 			name: "negative refresh",
 			cfg:  wirelogdConfig{Refresh: -5, Timeout: 300},
-			err:  true,
-		},
-		{
-			name: "overflowing refresh",
-			cfg:  wirelogdConfig{Refresh: int(maxDurationSeconds + 1), Timeout: 300},
 			err:  true,
 		},
 		{
@@ -258,7 +264,26 @@ func TestConfigDurations(t *testing.T) {
 		if !strings.Contains(err.Error(), "handshake suppression threshold") {
 			t.Errorf("error = %v, want it to name the suppression threshold", err)
 		}
+		if !strings.Contains(err.Error(), "-300") {
+			t.Errorf("error = %v, want it to name the offending value -300", err)
+		}
 	})
+
+	if maxIntSeconds > maxDurationSeconds {
+		t.Run("overflowing refresh", func(t *testing.T) {
+			t.Parallel()
+			// Computed at run time: as a constant this value does not
+			// fit a 32-bit int, and the test would not compile there.
+			tooBig := maxDurationSeconds + 1
+			_, _, err := configDurations(wirelogdConfig{Refresh: int(tooBig), Timeout: 300})
+			if err == nil {
+				t.Fatal("configDurations accepted a refresh interval above the overflow bound")
+			}
+			if !strings.Contains(err.Error(), "refresh interval") {
+				t.Errorf("error = %v, want it to name the refresh interval", err)
+			}
+		})
+	}
 }
 
 func TestRunStartupVersionNeedsNoDestination(t *testing.T) {
@@ -943,14 +968,17 @@ func TestPollLoopRetriesFailuresAndResumes(t *testing.T) {
 	assertRecoveryAudit(t, auditBuf.String(), resumedAt, qualifying, resumedAt.Add(10*time.Second), false)
 }
 
-// TestPollLoopResumesWithExistingBaseline covers the recovery round a
-// peer with an established baseline goes through: consecutive query
-// failures retain its state, and the first successful snapshot after
-// them both reports the resumption and classifies the peer's
-// qualifying handshake against the retained baseline — an
-// after-handshake-gap event carrying the observation-gap flag. A
-// regression that resets the tracker from the polling wiring, or
-// skips the recovery round's classification, breaks one of the two.
+// TestPollLoopResumesWithExistingBaseline covers the recovery rounds a
+// peer with an established baseline goes through. Five consecutive
+// query failures — more than the tracker's absence window — retain its
+// state: a regression that treated failed queries as empty snapshots
+// would have pruned the peer before recovery. The first successful
+// snapshot after them reports the resumption, and the peer's unchanged
+// handshake stays silent: a regression that cleared the baseline would
+// re-report the known handshake as a first observation. The next
+// recovery round classifies a qualifying handshake against the
+// retained baseline — an after-handshake-gap event carrying the
+// observation-gap flag.
 func TestPollLoopResumesWithExistingBaseline(t *testing.T) {
 	// Not parallel: a real-timer cadence test, and it mutates the
 	// process's default slog logger (see
@@ -968,6 +996,7 @@ func TestPollLoopResumesWithExistingBaseline(t *testing.T) {
 	// 300-second suppression threshold.
 	qualifying := t0.Add(400 * time.Second)
 	resumedAt := t0.Add(time.Hour)
+	requalifyingAt := resumedAt.Add(5 * time.Second)
 
 	var calls int
 	query := func() (peerSnapshot, error) {
@@ -979,15 +1008,31 @@ func TestPollLoopResumesWithExistingBaseline(t *testing.T) {
 			// successful snapshot only establishes it and reports
 			// nothing.
 			return testSnapshot(t0, testObservation(ifaceMain, keyA, t0)), nil
-		case 2, 3:
+		case 2, 3, 4, 5, 6:
 			// Consecutive failures with the baseline in place.
+			// Five of them exceed the tracker's absence window, so
+			// only the real retention rules keep the peer's state
+			// across this outage.
+			return peerSnapshot{}, errors.New("transient query failure")
+		case 7:
+			// The first success after the failures is the recovery
+			// round. The peer's unchanged handshake is the known
+			// one: equal timestamps never re-report it, and the
+			// resumption is still written even though the snapshot
+			// produces no events.
+			return testSnapshot(resumedAt, testObservation(ifaceMain, keyA, t0)), nil
+		case 8:
+			// Another failure before the qualifying evidence: the
+			// second recovery must carry the observation-gap
+			// context again.
 			return peerSnapshot{}, errors.New("transient query failure")
 		default:
-			// The first success after the failures is the recovery
-			// round. Stop scheduling from inside this poll: the loop
-			// must finish it and not start another.
+			// The second recovery classifies a qualifying
+			// handshake against the retained baseline. Stop
+			// scheduling from inside this poll: the loop must
+			// finish it and not start another.
 			close(stop)
-			return testSnapshot(resumedAt, testObservation(ifaceMain, keyA, qualifying)), nil
+			return testSnapshot(requalifyingAt, testObservation(ifaceMain, keyA, qualifying)), nil
 		}
 	}
 
@@ -999,12 +1044,47 @@ func TestPollLoopResumesWithExistingBaseline(t *testing.T) {
 	}
 	loop.run(stop, nil)
 
-	if calls != 4 {
-		t.Fatalf("poll attempts = %d, want 4", calls)
+	if calls != 9 {
+		t.Fatalf("poll attempts = %d, want 9", calls)
 	}
 
-	// The recovery snapshot's handshake carries the observation-gap flag.
-	assertRecoveryAudit(t, auditBuf.String(), resumedAt, qualifying, resumedAt, true)
+	// Six interrupted records, two resumptions and one handshake, in
+	// poll order. The unchanged handshake after the first resumption is
+	// silent; the qualifying handshake after the second carries the
+	// observation-gap flag.
+	lines := auditLines(t, auditBuf.String())
+	wantKinds := []string{
+		eventObservationInterrupted,
+		eventObservationInterrupted,
+		eventObservationInterrupted,
+		eventObservationInterrupted,
+		eventObservationInterrupted,
+		eventObservationResumed,
+		eventObservationInterrupted,
+		eventObservationResumed,
+		eventPeerHandshakeObserved,
+	}
+	if len(lines) != len(wantKinds) {
+		t.Fatalf("audit records = %d, want %d: %q", len(lines), len(wantKinds), auditBuf.String())
+	}
+	records := make([]map[string]any, len(lines))
+	for i, line := range lines {
+		records[i] = decodeAuditLine(t, line)
+	}
+	for i, want := range wantKinds {
+		assertStringField(t, records[i], "event", want)
+	}
+	for _, record := range records[:5] {
+		assertStringField(t, record, "error", auditErrorQueryFailed)
+	}
+	assertUTCTimestamp(t, records[5], "observed_at", resumedAt)
+	assertUTCTimestamp(t, records[7], "observed_at", requalifyingAt)
+
+	// The known handshake was not re-reported as a first observation;
+	// the qualifying one was classified against the retained baseline.
+	want := expectedEvent(ifaceMain, keyA, reasonAfterHandshakeGap, qualifying, requalifyingAt)
+	want.AfterObservationGap = true
+	assertHandshakeRecord(t, records[8], want)
 }
 
 func TestPollLoopShutdownWhileWaiting(t *testing.T) {

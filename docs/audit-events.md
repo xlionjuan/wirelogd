@@ -34,7 +34,7 @@ One handshake worth auditing.
 | `peer_public_key` | Peer public key in base64. |
 | `handshake_at` | The kernel's handshake timestamp at full precision. |
 | `observed_at` | The daemon's clock sampled after the `Devices()` query returned successfully. |
-| `endpoint_observed` | The peer's endpoint from that query's snapshot, in UDP address form (IPv6 stays bracketed). Omitted when the peer has no endpoint. The wgctrl-go Linux parser drops the zone of IPv6 link-local endpoints. |
+| `endpoint_observed` | The peer's endpoint from that query's snapshot, in UDP address form (IPv6 stays bracketed). For an IPv6 link-local endpoint the zone/scope ID cannot be recovered — the wgctrl-go Linux parser discards it — so the field alone does not identify the interface the address is scoped to. Omitted when the peer has no endpoint. |
 | `allowed_ips` | The peer's allowed networks from that query's snapshot, as complete CIDR strings, prefix length included. Omitted when the peer has none. |
 | `after_observation_gap` | `true` when detected query failures happened between the previous successful snapshot and this one. Omitted when false; an unreported truncated dump does not set it. |
 
@@ -85,7 +85,7 @@ baseline, so later handshakes are recorded normally.
 A WireGuard query failed: monitoring is interrupted and peer state is
 retained until a snapshot succeeds again. One record is written per
 failed poll attempt. The example shows the record shape with the unit
-tests' assertion values, not a captured run:
+tests' assertion values (`events_test.go`), not a captured run:
 
 | Field | Meaning |
 | ----- | ------- |
@@ -104,7 +104,7 @@ The first successful snapshot after one or more failed queries. The
 handshake events from that snapshot carry `after_observation_gap`:
 `true`, because handshakes during the interruption may have been
 coalesced or missed. Like the interrupted example above, the record
-below shows the unit tests' assertion values:
+below shows the unit tests' assertion values (`events_test.go`):
 
 | Field | Meaning |
 | ----- | ------- |
@@ -137,8 +137,11 @@ non-empty `NLDEBUG` enables the netlink debugger underneath the
 WireGuard query, and level 1 or higher can write raw netlink payloads —
 which can carry the interface private key and peer preshared keys — to
 standard error, while `NLDEBUG=level=0` suppresses the message dumps.
-Never set `NLDEBUG` on a production daemon, and treat any output
-produced with it as secret-bearing; the [security notes in the
+Wirelogd fails closed on this hazard: started with any non-empty
+`NLDEBUG` — including `level=0` — it refuses to start and exits with
+status 1 before any WireGuard query runs. Never set `NLDEBUG` on a
+production daemon, and treat any output produced with it as
+secret-bearing; the [security notes in the
 README](../README.md#security-notes) carry the full hazard treatment
 (#25, #26).
 
@@ -187,6 +190,14 @@ block shutdown too. While the general log destination is still opening,
 SIGINT or SIGTERM can instead exit with status 0 before daemon records are
 written. Consumers should keep draining stdout and other output destinations.
 
+Shutdown waits for an in-flight WireGuard query to finish (#24);
+wgctrl-go's query has no cancellation or deadline imposed by wirelogd.
+On Linux, wgctrl-go's `Devices()` also queries visible userspace devices
+before wirelogd projects them out, so an unresponsive userspace control
+socket can delay polling — and, once that shutdown is integrated, the
+shutdown wait as well — even when only kernel devices are audited.
+There is no fixed deadline on the query or the shutdown.
+
 ## Destinations and modes
 
 - Audit records always go to standard output, always as JSON Lines.
@@ -206,9 +217,20 @@ written. Consumers should keep draining stdout and other output destinations.
   the shared stream — including the start of the next audit record.
   Consumers who need every stdout line parseable should send the
   general log elsewhere with `-log-destination syslog` or a file
-  path.
+  path. The sharing has one limit in the other direction, which the
+  audit writer cannot repair either: when a failed audit write's
+  newline patch fails too, the audit writer holds back its own
+  records, but the general log keeps writing — the general log line
+  that follows is appended to the residual half line, so that one
+  general log line is glued onto the bad line and a line-oriented
+  consumer loses it (see Write failures).
 - `-log-destination syslog` or a file path: general log lines go there
-  and stdout carries only audit records.
+  and stdout carries only audit records. The file and stdout must be
+  different destinations: if stdout is redirected to the very file
+  the general log has open for appending, the two writers hold
+  independent file descriptors and write at independent offsets, so
+  an audit write can overwrite general log content while both writes
+  report success. Point them at different files.
 - `-log-format text` turns the general log lines into non-JSON
   text; audit records stay JSON Lines. Under the default
   `-log-destination stdout` the shared stream then mixes text log
@@ -248,7 +270,7 @@ example:
 In the first-release schema the same activity is one self-contained JSON
 object per line. The two records are a schema comparison, not one
 captured run converted; the new-format record below shows the shape with
-the unit tests' assertion values:
+the unit tests' assertion values (`events_test.go`):
 
 ```json
 {"schema_version":1,"event":"peer_handshake_observed","reason":"after_handshake_gap","interface":"wg0","peer_public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","handshake_at":"2025-01-01T00:01:30.123456789Z","observed_at":"2025-01-01T00:01:35.987654321Z","endpoint_observed":"[2001:db8::1]:51820","allowed_ips":["192.0.2.0/24","2001:db8:10::/64"],"after_observation_gap":true}

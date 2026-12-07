@@ -58,6 +58,10 @@ format.
   enable debug logging; dumps the projected snapshot to the general log (interface name, peer public key, endpoint, allowed CIDRs and handshake time; interface private keys and peer preshared keys are never read into the snapshot)
 
 .PP
+\fB-h\fP, \fB-help\fP
+  print the flag package's help listing and exit; an implicit entry of the Go flag package, not a registered flag (#24)
+
+.PP
 \fB-log-destination\fP=DEST
   logging destination, could be "stdout", "syslog" or a file path (default "stdout")
 
@@ -85,10 +89,14 @@ the file keep their built-in defaults: debug (false), log_destination
 Hard-coded defaults are overridden by the configuration file, and
 explicitly passed flags override the file. A configuration file that
 cannot be read or parsed is a startup error. Once #24 is integrated, an
-invalid or overflowing duration produces a startup error before
-monitoring starts: the refresh interval must be at least 1 second, and
-neither the interval nor the suppression threshold may overflow the
-conversion to nanoseconds.
+invalid or out-of-range duration produces a startup error before
+monitoring starts: on the supported amd64 and arm64 platforms the
+refresh interval must be 1 to 9,223,372,036 seconds and the suppression
+threshold 0 to 9,223,372,036 seconds; a negative threshold is rejected
+because every gap would exceed it and suppress nothing, and the upper
+bound keeps the conversion to nanoseconds from overflowing. A zero
+threshold lets every positive time difference qualify, with the
+baseline, anomaly and deduplication rules still applying.
 
 .SH FILES
 .PP
@@ -99,7 +107,13 @@ preserves it; an installation from the old layout, whose live
 configuration was /etc/wirelogd/config.json, has that file copied to the
 new path when absent, keeping its permissions and ownership. On Debian
 upgrade the old file is staged as a private archive under /var/lib
-before unpack removes the old path
+before unpack removes the old path. Two configure stops are
+admin-visible (#26): a unit override or drop-in that still references
+the removed /etc/wirelogd/config.json stops configure with a
+diagnostic; repoint it to /etc/wirelogd/wirelogd.json, then run
+"dpkg --configure wirelogd". And a live path that is itself a symlink
+to the removed legacy file stops configure, with the staged archive and
+the symlink preserved for manual reconciliation before retrying
 
 .PP
 /usr/share/wirelogd/config.json
@@ -117,6 +131,10 @@ round from being scheduled; the query already in flight is waited for (the
 WireGuard query cannot be cancelled and the polling loop sets no timeout on
 it), and that round's records are attempted before the log destination is
 closed. A genuinely stuck kernel dump would delay shutdown until it returns.
+On Linux, wgctrl-go's Devices() also queries visible userspace devices
+before wirelogd projects them out, so an unresponsive userspace control
+socket can delay polling and shutdown even when only kernel devices are
+audited; see docs/audit-events.md in the wirelogd source.
 Blocked audit writes, synchronous general log writes, and stderr diagnostics
 can also delay shutdown until they return. Audit write errors are reported
 on stderr on a best-effort basis.
@@ -125,10 +143,14 @@ on stderr on a best-effort basis.
 .PP
 Never set \fBNLDEBUG\fP on a production daemon. A non-empty NLDEBUG enables
 the netlink debugger used for the WireGuard query, defaulting to level 1;
-the level can be overridden. Level 1 or higher can write raw netlink
-payloads to standard error, while NLDEBUG=level=0 suppresses the message
-dumps. WireGuard device dumps can carry the interface private key
-and peer preshared keys, so the output is secret-bearing: keep it
+the level can be overridden. Wirelogd fails closed on this hazard:
+started with any non-empty NLDEBUG, including NLDEBUG=level=0, it
+refuses to start and exits with status 1 before any WireGuard query runs.
+Whatever does run with it faces the upstream hazard: level 1 or higher
+can write raw netlink payloads to standard error, while
+NLDEBUG=level=0 suppresses the message dumps. WireGuard device dumps
+can carry the interface private key and peer preshared keys, so the
+output is secret-bearing: keep it
 access-restricted, destroy it, and do not forward it to the journal or a
 log shipper. The shipped unit removes NLDEBUG from the service
 environment with UnsetEnvironment=NLDEBUG (#26); a process started

@@ -45,7 +45,12 @@ peers without an interruption record; completeness is not guaranteed.
   `observation_resumed`, and a clearly future timestamp is reported as a
   `future_timestamp` anomaly even in the baseline snapshot. A restart
   rebuilds the baselines from its own first successful snapshot, so
-  handshakes completed while the daemon was down leave no record.
+  handshakes already visible in that snapshot leave no record. The
+  no-replay guarantee is scoped to that first successful snapshot: a
+  handshake completed while the daemon was down but first seen in a
+  later snapshot is reported then, as a `first_observed_handshake`
+  carrying its original kernel timestamp, because the tracker has
+  already primed by then.
 - **Suppression.** Every observed handshake advances the peer's baseline.
   For a peer whose baseline is already a valid handshake, a record is
   selected only when the gap since the peer's previously observed handshake
@@ -147,9 +152,14 @@ $ sudo just install /opt/wl  # the prefix is positional
 ```
 
 The prefix must be a non-empty absolute path built from letters, digits
-and the characters `/ . _ + -`, and it must not be `/` itself or start
-with `//`; the recipes reject anything else with an error before
-touching the system (#26). The prefix is interpolated into shell code, a sed
+and the characters `/ . _ + -`, and it must not be `/` itself, start
+with `//`, or resolve to `/` (a `/usr/..` prefix is rejected for that
+reason); the recipes reject anything else with an error before
+touching the system (#26). Only the literal `/usr` opts into the
+distribution's `/usr/bin`: unless the prefix is literally `/usr`,
+destination directories derived from it that resolve to `/usr/bin` or
+inside it are rejected, including through symlinks — `/opt/wl` passes.
+The prefix is interpolated into shell code, a sed
 replacement and the unit's `ExecStart` line, so whitespace
 (`wire log`), metacharacters (`a&b`), an empty value or a relative path
 would otherwise corrupt the installation or produce a unit systemd
@@ -162,15 +172,16 @@ those trees is accepted, the service cannot execute the binary from
 there — keep source-install prefixes under `/usr`, `/opt` or similar
 trees.
 
-The supported `/usr` prefix overlaps the Debian package's executable,
-manual page and sample configuration paths. Installing there can overwrite
-package-managed files, and uninstalling with that prefix removes them;
-avoid it when the Debian package is installed.
+The supported `/usr` prefix overlaps the Debian package's final
+executable, manual page and sample configuration paths (#29). Installing
+there can overwrite package-managed files, and uninstalling with that
+prefix removes them (#26); avoid it when the Debian package is installed.
 
 All source prefixes also install `/etc/systemd/system/wirelogd.service`,
-which takes precedence over the Debian package's unit of the same name.
-Source uninstall removes that unit and, when systemd is running, attempts
-to stop and disable the shared service even if the package remains installed.
+which takes precedence over the Debian package's unit of the same name
+(#26). Source uninstall removes that unit and, when systemd is running,
+attempts to stop and disable the shared service even if the package
+remains installed (#26).
 
 The recipe installs the built executable, the manual page, the sample
 configuration and the systemd unit, creates the `wirelogd` system
@@ -189,10 +200,11 @@ The unit always goes to `/etc/systemd/system`, which every systemd searches
 independently of the prefix; its `ExecStart` is rendered for the chosen
 prefix, and the other artifacts move with it. Note that
 `systemctl enable --now` starts the unit only when it is not already
-active: re-running the recipe or switching prefixes does not restart a
+active (#26): re-running the recipe or switching prefixes does not restart a
 running service, so the old executable keeps running until you run
-`systemctl restart wirelogd` (the verification doc records the
-`MainPID` procedure that proves the switch).
+`systemctl restart wirelogd` (the `MainPID` procedure in
+[docs/agents/verification.md](docs/agents/verification.md) proves the
+switch).
 
 The live configuration is `/etc/wirelogd/wirelogd.json` (#26). It is created
 only when absent — a dangling symlink in its place counts as present
@@ -202,11 +214,18 @@ old layout — whose unit read `/etc/wirelogd/config.json` as its live
 configuration — is migrated on the next `just install`: that file is
 adopted as the live configuration when no live file exists yet,
 keeping its own permissions and ownership (`cp -p`), and the mode of an
-existing `/etc/wirelogd` directory is left untouched. The sample
+existing `/etc/wirelogd` directory is left untouched. The migration has
+preconditions (#26): the configuration directory and the legacy file
+must be real, root-owned paths writable only by root; when no live file
+exists yet, a pending Debian migration must be completed or reconciled
+before source installation; and a retry after an interrupted source
+migration whose published copy differs from the legacy file stops the
+install for manual reconciliation instead of overwriting either. The sample
 itself is refreshed on re-install, so new defaults stay visible.
 
 `just uninstall` removes the installed files, including the unit
-file — with or without a running systemd manager (#26). Stopping and
+file — with or without a running systemd manager (#26); like the
+install recipe, it must run as root. Stopping and
 disabling the service is attempted only when systemd runs as PID 1.
 Without a manager, a wants symlink left by an earlier enable may remain
 under `/etc/systemd/system/multi-user.target.wants/`. Even if it points
@@ -251,12 +270,26 @@ the meantime; an administrator-provided live file always wins. The
 packaged sample under `/usr/share` refreshes on every upgrade; the
 live configuration is never touched again.
 
+Two configure stops are deliberate and admin-visible (#26). When systemd
+runs as PID 1 and a unit override or drop-in still references the removed
+`/etc/wirelogd/config.json`, configure stops with a diagnostic instead of
+restarting the service into a missing-configuration failure: repoint the
+override to `/etc/wirelogd/wirelogd.json`, then run
+`dpkg --configure wirelogd` to complete the upgrade. And when the live
+path itself is a symlink pointing at the removed legacy file, configure
+stops too: the staged archive and the symlink are preserved, and the
+administrator reconciles the paths manually — for example by restoring
+the symlink's target — before retrying.
+
 An upgrade never re-applies the preset policy (#26): the enable state the
 administrator left on disk — the unit's wants symlink — is kept exactly
-as-is and only registered with `deb-systemd-helper update-state`, so
-later helper invocations honour the disk state instead of the preset
-(disabling between the unpack and the configure sticks, and so does
-enabling). The service restart goes through `deb-systemd-invoke
+as-is and only registered with `deb-systemd-helper update-state`. That
+registration is the upgrade-time guarantee; later helper invocations
+honour the registered disk state instead of the preset only under the
+conditions #26 documents — with a `systemctl` available, a later enable
+follows the registered state, while without one the helper may rebuild
+the wants symlink (disabling between the unpack and the configure
+sticks, and so does enabling). The service restart goes through `deb-systemd-invoke
 try-restart`, which only acts when systemd runs as PID 1, can be
 vetoed by `policy-rc.d`, and only restarts a service that is running:
 a stopped service stays stopped, and a disabled but running service
@@ -303,10 +336,15 @@ Configuration precedence is, by lowest (most easily overridden) to highest
 - command-line arguments passed explicitly
 
 A configuration file that cannot be read or parsed is a startup error.
-Once #24 is integrated, an invalid or overflowing duration produces a
-clear startup error before the daemon starts monitoring: the refresh
-interval must be at least 1 second, and neither the interval nor the
-suppression threshold may overflow the conversion to nanoseconds.
+Once #24 is integrated, an invalid or out-of-range duration produces a
+clear startup error before the daemon starts monitoring: on the
+supported amd64 and arm64 platforms the refresh interval must be
+1 to 9,223,372,036 seconds and the suppression threshold
+0 to 9,223,372,036 seconds — a negative threshold is rejected (#24)
+because every gap would exceed it and suppress nothing, and the upper
+bound keeps the conversion to nanoseconds from overflowing. A zero
+threshold lets every positive time difference qualify as an event,
+with the baseline, anomaly and deduplication rules still applying.
 
 ## Output and destinations
 
@@ -338,8 +376,12 @@ collection strategy are covered in the destinations and modes notes
   through the `github.com/mdlayher/netlink` package underneath wgctrl-go,
   which reads `NLDEBUG` as debug arguments: a non-empty value enables the
   netlink debugger, defaulting to level 1, and the level can be overridden.
-  Level 1 or higher can write raw Netlink payloads to standard error;
-  `NLDEBUG=level=0` suppresses the message dumps. WireGuard
+  Wirelogd fails closed on this hazard: started with any non-empty
+  `NLDEBUG` — including `level=0` — it refuses to start and exits with
+  status 1 before any WireGuard query runs. The upstream hazard applies to
+  whatever does run with it: level 1 or higher can write raw Netlink
+  payloads to standard error, while `NLDEBUG=level=0` suppresses the
+  message dumps. WireGuard
   device dumps can carry the interface private key and per-peer preshared
   keys, so `NLDEBUG` output is secret-bearing: keep it access-restricted,
   destroy it, and never forward it to the journal or a log shipper. The
@@ -352,7 +394,12 @@ collection strategy are covered in the destinations and modes notes
 
 Wirelogd audits Linux kernel WireGuard interfaces in the daemon's network
 namespace — one namespace per daemon. Devices that wgctrl-go reports as
-userspace or unknown implementations are skipped. Release builds target
+userspace or unknown implementations are skipped. The WireGuard query
+itself also contacts visible userspace devices before the projection
+filters them out, so an unresponsive userspace control socket can delay
+polling — and, once #24's orderly shutdown is integrated, shutdown too —
+even though only kernel devices are audited (see
+[Audit events](docs/audit-events.md)). Release builds target
 Linux `amd64` and `arm64` (#29).
 
 ## Development

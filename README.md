@@ -2,18 +2,21 @@
 
 Wirelogd is a logging daemon for WireGuard. Since WireGuard itself does not log
 the state of its peers (and since it is UDP based so there is no concept of
-"connection state"), Wirelogd relies on the latest handshake to determine if a
-peer is active or inactive. While there is trafic the handshake should be
-renewed every 2 minutes. If there is no trafic handshake is not renewed. Based
-on this behavior we assume that if there is no new handshake after a while
-(default Wirelogd timeout value is 5 minutes), the client is probably inactive.
+"connection state"), Wirelogd relies on the latest handshake to audit peer
+activity. While there is traffic the handshake should be renewed every 2
+minutes, so routine rekeys are suppressed: only the first observation of a
+valid handshake and a handshake that follows a gap longer than the configured
+suppression threshold (default 300 seconds) are reported as audit events.
+The first snapshot after startup only establishes the baselines, so a handshake
+already present then is not reported as a first observation.
 
+Audit records are written to the daemon's standard output as JSON Lines, one
+JSON object per line (see docs/audit-events.md for the full schema).
 Output in journalctl will look like this:
 
 ```
 # journalctl -t wirelogd -f
-juin 12 15:19:12 hostname wirelogd[15233]: {"level":"info","time":"2022-06-12T11:29:25+02:00","message":"start wirelogd"}
-juin 12 15:19:37 hostname wirelogd[15233]: {"level":"info","peer":{"interface":"wg0","public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","endpoint":"203.0.113.162:57891","allowed_ips":"192.0.2.119"},"state":"active","time":"2022-06-12T11:28:01+02:00"}
+Jan 01 00:01:35 hostname wirelogd[15233]: {"schema_version":1,"event":"peer_handshake_observed","reason":"first_observed_handshake","interface":"wg0","peer_public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","handshake_at":"2025-01-01T00:01:30.123456789Z","observed_at":"2025-01-01T00:01:35.987654321Z","endpoint_observed":"[2001:db8::1]:51820","allowed_ips":["192.0.2.0/24","2001:db8:10::/64"],"after_observation_gap":true}
 ```
 
 ## Usage

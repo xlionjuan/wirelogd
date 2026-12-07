@@ -110,11 +110,14 @@ func (t *handshakeTracker) markEmitted(st *peerState, h time.Time) {
 	st.emitted = append(st.emitted, h.UTC())
 }
 
-// handshakeEvent reports one handshake worth auditing.
+// handshakeEvent reports one handshake worth auditing. The endpoint
+// and allowed networks are the values observed with the handshake, so
+// an audit record built from the event is self-contained.
 type handshakeEvent struct {
 	Interface   string
 	PublicKey   string
 	Endpoint    string
+	AllowedIPs  []string
 	Reason      handshakeReason
 	HandshakeAt time.Time
 	ObservedAt  time.Time
@@ -177,6 +180,13 @@ func newHandshakeTracker(threshold time.Duration) *handshakeTracker {
 // next successful snapshot carry the observation-gap context.
 func (t *handshakeTracker) noteQueryFailure() {
 	t.gapPending = true
+}
+
+// observationGapPending reports whether a query failed since the last
+// successful snapshot, so the next successful snapshot resumes
+// monitoring after an observation gap.
+func (t *handshakeTracker) observationGapPending() bool {
+	return t.gapPending
 }
 
 // processSnapshot applies one successful snapshot to the state model and
@@ -330,6 +340,7 @@ func newHandshakeEvent(reason handshakeReason, key peerKey, obs peerObservation,
 		Interface:   key.Interface,
 		PublicKey:   key.PublicKey,
 		Endpoint:    obs.Endpoint,
+		AllowedIPs:  obs.AllowedIPs,
 		Reason:      reason,
 		HandshakeAt: obs.Handshake,
 		ObservedAt:  observedAt,

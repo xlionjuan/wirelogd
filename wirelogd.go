@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -60,6 +61,13 @@ func init() {
 func main() {
 	// Parse the flags defined in init
 	flag.Parse()
+
+	// Fail closed on the netlink package's debug switch before any
+	// WireGuard query can run (docs/audit-events.md, "NLDEBUG").
+	if err := refuseNetlinkDebug(os.Getenv); err != nil {
+		fmt.Fprintln(os.Stderr, "wirelogd: "+err.Error())
+		os.Exit(1)
+	}
 
 	// Read config file
 	if configFile != "" {
@@ -132,6 +140,17 @@ func main() {
 	logger := slog.New(logHandler)
 	slog.SetDefault(logger)
 
+	// Catch shutdown signals; SIGPIPE is ignored so a broken output
+	// pipe never kills the daemon and never competes with the stop
+	// signals (notifyStopSignals).
+	c := notifyStopSignals()
+	go func() {
+		for range c {
+			slog.Info("stop wirelogd")
+			os.Exit(0)
+		}
+	}()
+
 	configJSON, _ := json.Marshal(config)
 	slog.Debug("", slog.String("config", string(configJSON)))
 
@@ -141,15 +160,6 @@ func main() {
 	}
 
 	slog.Info("start wirelogd")
-
-	// catch sigterm signal
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-c
-		slog.Info("stop wirelogd")
-		os.Exit(0)
-	}()
 
 	// init handshake state; the suppression threshold is the configured
 	// handshake timeout in seconds. Reject values whose nanosecond
@@ -164,44 +174,123 @@ func main() {
 	}
 	handshakes := newHandshakeTracker(time.Duration(config.Timeout) * time.Second)
 
+	// Audit records go to stdout as JSON Lines whatever the general
+	// log destination and format are (docs/audit-events.md).
+	audit := newEventWriter(os.Stdout)
+
 	for {
 		snapshot, err := queryPeerSnapshot()
 		if err != nil {
-			// A failed query is reported as such and never feeds the
-			// state model an empty snapshot masquerading as a valid
-			// one. Peer state is retained and the observation gap is
-			// recorded; retry handling is #24.
-			slog.Error("WireGuard query failed", slog.Any("error", err))
-			handshakes.noteQueryFailure()
+			reportQueryFailure(handshakes, audit)
 		} else {
-			peersJSON, _ := json.Marshal(snapshot.Peers)
-			slog.Debug("", slog.String("peers", string(peersJSON)))
+			// The debug dump of the whole snapshot is only marshaled
+			// when debug logging is enabled; it carries no key
+			// material because the projection has no fields for it.
+			// A marshal failure is impossible for this projection
+			// (strings and times only) and the dump is best effort
+			// anyway: the debug line is simply dropped.
+			if logger.Enabled(context.TODO(), slog.LevelDebug) {
+				peersJSON, _ := json.Marshal(snapshot.Peers)
+				slog.Debug("", slog.String("peers", string(peersJSON)))
+			}
 
+			// One resumed record per recovery, before the snapshot's
+			// own findings; the snapshot's events carry the gap
+			// context.
+			gap := handshakes.observationGapPending()
 			events, diagnostics := handshakes.processSnapshot(snapshot)
+			if gap {
+				reportAuditWrite(os.Stderr, eventObservationResumed, audit.writeObservationResumed(snapshot.ObservedAt))
+			}
 			for _, diagnostic := range diagnostics {
-				slog.Warn("",
-					slog.String("interface", diagnostic.Interface),
-					slog.String("public_key", diagnostic.PublicKey),
-					slog.String("diagnostic", string(diagnostic.Kind)),
-					slog.Time("handshake", diagnostic.Handshake),
-					slog.Time("baseline", diagnostic.Baseline),
-					slog.Time("observed_at", diagnostic.ObservedAt),
-				)
+				reportAuditWrite(os.Stderr, eventPeerHandshakeAnomaly, audit.writePeerHandshakeAnomaly(diagnostic))
 			}
 			for _, event := range events {
-				slog.Info("",
-					slog.String("interface", event.Interface),
-					slog.String("public_key", event.PublicKey),
-					slog.String("endpoint", event.Endpoint),
-					slog.String("reason", string(event.Reason)),
-					slog.Time("handshake_at", event.HandshakeAt),
-					slog.Time("observed_at", event.ObservedAt),
-					slog.Bool("after_observation_gap", event.AfterObservationGap),
-				)
+				reportAuditWrite(os.Stderr, eventPeerHandshakeObserved, audit.writeHandshakeEvent(event))
 			}
 		}
 
 		// wait
 		time.Sleep(time.Duration(config.Refresh) * time.Second)
+	}
+}
+
+// netlinkDebugEnv is the debug switch of the mdlayher/netlink package
+// underneath wgctrl. When it is set, that package logs raw kernel
+// responses straight to standard error — and the kernel's WireGuard
+// GET response can carry the interface private key and peer preshared
+// keys — before wgctrl decodes them and before the snapshot projection
+// can exclude key material. Nothing in wirelogd can intercept or
+// filter that output, whatever -debug and the destination settings
+// say (docs/audit-events.md, "NLDEBUG").
+const netlinkDebugEnv = "NLDEBUG"
+
+// refuseNetlinkDebug returns the startup error that fails closed when
+// the netlink package's debug switch is set in the environment: raw
+// Netlink responses would reach standard error ahead of every
+// exclusion rule the daemon applies to its own output, so the daemon
+// must not start. env is passed so tests can drive the check without
+// touching the process environment.
+func refuseNetlinkDebug(env func(string) string) error {
+	if env(netlinkDebugEnv) != "" {
+		return fmt.Errorf(
+			"refusing to start: %s is set; the netlink package would write raw kernel responses, which can carry WireGuard key material, to standard error before the snapshot projection can exclude them — unset %s in the daemon environment to run wirelogd (see docs/audit-events.md, NLDEBUG)",
+			netlinkDebugEnv, netlinkDebugEnv)
+	}
+	return nil
+}
+
+// notifyStopSignals installs the daemon's stop-signal handling and
+// returns the channel its stop signals arrive on: os.Interrupt and
+// SIGTERM, nothing else. SIGPIPE is ignored first, so a write to
+// stdout or stderr that hits EPIPE returns the error to the writer —
+// reported like any write error — instead of the Go runtime's
+// default SIGPIPE death for writes to fd 1 and 2. Ignoring SIGPIPE
+// before installing the stop notifications also keeps their one-slot
+// channel free of the kernel's duplicate EPIPE notices: with SIGPIPE
+// notified instead, a queued EPIPE notice could crowd out the SIGTERM
+// that stops the daemon.
+func notifyStopSignals() chan os.Signal {
+	signal.Ignore(syscall.SIGPIPE)
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+	return c
+}
+
+// reportQueryFailure reports one failed WireGuard query on every
+// output channel. It must be called as soon as the query returns its
+// error, with nothing in between: observed_at is defined as when the
+// failure was observed (docs/audit-events.md), so the moment is
+// sampled first — before the general log write, which a stalled log
+// destination could otherwise bake into the record's timestamp.
+//
+// The failed query is reported as such and never feeds the state
+// model an empty snapshot masquerading as a valid one: peer state is
+// retained, the tracker notes the observation gap, and retry handling
+// is #24. The failure is classified, never serialized: wgctrl can
+// quote a raw control response verbatim, so no output may carry the
+// error text (docs/audit-events.md, "Field policy").
+func reportQueryFailure(handshakes *handshakeTracker, audit *eventWriter) {
+	observedAt := time.Now()
+	slog.Error("WireGuard query failed", slog.String("error", auditErrorQueryFailed))
+	handshakes.noteQueryFailure()
+	reportAuditWrite(os.Stderr, eventObservationInterrupted, audit.writeObservationInterrupted(observedAt))
+}
+
+// reportAuditWrite surfaces one failed audit write as a single
+// greppable line naming the record kind and the error. The polling
+// loop passes os.Stderr: the report must not go through the slog
+// handler, because the configured -log-destination may be the very
+// stdout the audit write just failed on, and slog does not return
+// handler write errors — a handler-based report could vanish
+// silently. Standard error is plain-text diagnostics, never audit
+// records. The report is best effort: if stderr is broken as well
+// the error is dropped — SIGPIPE is ignored, so this write cannot
+// kill the daemon either — and monitoring continues either way.
+func reportAuditWrite(w io.Writer, record string, err error) {
+	if err != nil {
+		// Best effort and deliberately unchecked: if stderr is
+		// broken as well, there is nowhere left to report.
+		_, _ = fmt.Fprintf(w, "wirelogd: failed to write %s record: %v\n", record, err)
 	}
 }

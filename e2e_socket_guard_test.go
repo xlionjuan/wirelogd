@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -27,7 +28,7 @@ func TestE2ESocketIsolationGuard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer mnt.Close()
+		defer func() { _ = mnt.Close() }()
 		if err := syscall.Fstat(int(mnt.Fd()), &current); err != nil || e2eSameNetns(parent, current) {
 			t.Fatal("socket regression requires a different mount namespace")
 		}
@@ -38,20 +39,42 @@ func TestE2ESocketIsolationGuard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer listener.Close()
+		defer func() { _ = listener.Close() }()
 		ns, err := os.Open("/proc/thread-self/ns/net")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer ns.Close()
+		defer func() { _ = ns.Close() }()
+		// Pass the full handoff explicitly: fd 3 for the scenario's
+		// network namespace, fds 6–9 for the outer and inner mount/net
+		// namespaces the Go guard validates. The runner's sudo path can
+		// close inherited descriptors, so the regression must not rely
+		// on inheritance for a valid handoff.
+		null, err := os.Open("/dev/null")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = null.Close() }()
+		handoff := []*os.File{ns, null, null} // fds 3–5
+		for _, fd := range []int{6, 7, 8, 9} {
+			file, err := os.Open("/proc/self/fd/" + strconv.Itoa(fd))
+			if err != nil {
+				// Standalone runs outside the runner have no namespace
+				// descriptors to forward; a placeholder keeps the inner
+				// descriptor positions aligned, and the socket-path
+				// check still refuses before the guard reaches them.
+				file = null
+			}
+			handoff = append(handoff, file)
+		}
 		for _, name := range []string{"TestE2ERealKernelHandshakeAuditing", "TestE2EPairSetupCleansUpAfterPartialCreation"} {
 			t.Run(name, func(t *testing.T) {
 				cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^"+name+"$")
-				cmd.ExtraFiles = []*os.File{ns}
+				cmd.ExtraFiles = handoff
 				cmd.Env = append(os.Environ(), "E2E_NETNS_FD=3")
 				out, err := cmd.CombinedOutput()
-				if err == nil || !strings.Contains(string(out), "refusing kernel E2E: socket isolation is not verified") {
-					t.Fatalf("expected socket isolation refusal, got %v: %s", err, out)
+				if err == nil || !strings.Contains(string(out), "refusing kernel E2E: socket isolation is not verified: /var/run is not the expected symlink") {
+					t.Fatalf("expected the precise socket isolation refusal, got %v: %s", err, out)
 				}
 			})
 		}
@@ -72,7 +95,7 @@ func TestE2ESocketIsolationGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer mnt.Close()
+	defer func() { _ = mnt.Close() }()
 	cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", "--mount", "sh", "-ec", "mount --make-rprivate /; mount -t tmpfs tmpfs /var; exec \"$@\"", "sh", os.Args[0], "-test.v", "-test.run=^TestE2ESocketIsolationGuard$")
 	cmd.ExtraFiles = []*os.File{mnt}
 	cmd.Env = append(os.Environ(), "E2E_SOCKET_GUARD_CHILD=1", "PATH="+ipDir+":"+os.Getenv("PATH"))

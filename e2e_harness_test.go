@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -344,6 +345,30 @@ func e2eSkipUnmet(t *testing.T, format string, args ...any) {
 	t.Skipf("UNMET PREREQUISITE: %s", fmt.Sprintf(format, args...))
 }
 
+// e2eProbeFailureKnown reports whether a failed scratch-interface probe
+// is a known environment limitation: a permission failure, a leftover
+// probe interface, or a kernel without (full) WireGuard support. Those
+// are unmet prerequisites. Anything else is an unexpected probe failure
+// and must FAIL, never skip or report UNMET.
+func e2eProbeFailureKnown(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	for _, marker := range []string{
+		"Operation not permitted",
+		"Permission denied",
+		"Operation not supported",
+		"No such device",
+		"File exists",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // e2eRequireKernelWireGuard gates the kernel scenario on one isolated
 // network namespace with live administration rights for kernel
 // WireGuard, and returns the wgctrl client used for the scenario's own
@@ -389,7 +414,13 @@ func e2eRequireKernelWireGuard(t *testing.T) *wgctrl.Client {
 	if err != nil {
 		_ = c.Close()
 		if !created {
-			e2eSkipUnmet(t, "cannot create the probe interface %s: %v — run through `just test-e2e`", probe, err)
+			// A known environment limitation is an unmet prerequisite;
+			// an unexpected probe failure is a FAIL with its reason,
+			// never a skip or UNMET.
+			if e2eProbeFailureKnown(err) {
+				e2eSkipUnmet(t, "cannot create the probe interface %s: %v — run through `just test-e2e`", probe, err)
+			}
+			t.Fatalf("unexpected failure creating the probe interface %s: %v", probe, err)
 		}
 		t.Fatalf("delete the probe interface %s: %v", probe, err)
 	}
@@ -851,6 +882,35 @@ func e2eDaemonBinary(t *testing.T) string {
 		t.Fatalf("build the daemon: %v\n%s", err, out)
 	}
 	return bin
+}
+
+// TestE2EProbeFailureClassification pins the kernel probe's failure
+// classification: a known environment limitation (permission, collision,
+// missing kernel feature) is an unmet prerequisite, while an unexpected
+// failure is a FAIL, never a skip.
+func TestE2EProbeFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		wantKnown     bool
+	}{
+		{"permission-denied", "ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: Operation not permitted", true},
+		{"permission-denied-generic", "cannot create: Permission denied", true},
+		{"leftover-probe-interface", "ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: File exists", true},
+		{"missing-kernel-module", "ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: Operation not supported", true},
+		{"missing-device", "ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: No such device", true},
+		{"unexpected", "ip link add wge2eprobe type wireguard failed: exit status 1: cgroup controller wedged: banana", false},
+		{"nil-error", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.name != "nil-error" {
+				err = errors.New(tc.message)
+			}
+			if got := e2eProbeFailureKnown(err); got != tc.wantKnown {
+				t.Fatalf("e2eProbeFailureKnown(%v) = %t, want %t", err, got, tc.wantKnown)
+			}
+		})
+	}
 }
 
 // e2eWantHandshake is one expected handshake record.

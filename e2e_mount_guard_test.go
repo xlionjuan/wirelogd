@@ -71,7 +71,7 @@ func e2eCheckFixtureHandoff(target, mountpoint string) error {
 		return err
 	}
 	dir := os.NewFile(uintptr(fd), target)
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	var fs syscall.Statfs_t
 	if err := syscall.Fstatfs(fd, &fs); err != nil {
 		return err
@@ -125,6 +125,56 @@ func e2eCheckFixtureHandoff(target, mountpoint string) error {
 	return fmt.Errorf("fixture mount id not found")
 }
 
+// e2eFixtureInvocationTimeout bounds every mount-fixture invocation:
+// a launcher that never returns (a stuck unshare, a wedged helper) is
+// killed with its accumulated output instead of hanging the suite until
+// the 30-minute test ceiling.
+const e2eFixtureInvocationTimeout = 3 * time.Minute
+
+// e2eRunWithTimeout runs cmd with the fixture invocation timeout and
+// returns its combined output; a timeout kills the process and surfaces
+// the timeout to the caller for classification.
+func e2eRunWithTimeout(t *testing.T, timeout time.Duration, cmd *exec.Cmd) (string, error) {
+	t.Helper()
+	var out strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	select {
+	case err := <-waited:
+		return out.String(), err
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		waitErr := <-waited
+		return out.String(), fmt.Errorf("the fixture invocation exceeded %s and was killed (exit status: %v)", timeout, waitErr)
+	}
+}
+
+// TestE2EFixtureInvocationTimeout pins the invocation timeout of the
+// mount-fixture launcher: a fixture invocation that never returns is
+// killed instead of hanging the suite until its own 30-minute ceiling.
+func TestE2EFixtureInvocationTimeout(t *testing.T) {
+	cmd := exec.Command("bash", "-c", "sleep 60")
+	start := time.Now()
+	out, err := e2eRunWithTimeout(t, 2*time.Second, cmd)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("a hanging fixture invocation must fail: out=%s", out)
+	}
+	if elapsed >= 60*time.Second {
+		t.Fatalf("the invocation was not killed by the timeout; it ran %s until the child returned", elapsed)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("the hanging invocation took %s to kill, want a prompt kill", elapsed)
+	}
+	if !strings.Contains(err.Error(), "invocation exceeded") {
+		t.Fatalf("the timeout error must say the invocation exceeded the limit, got %v", err)
+	}
+}
+
 func TestE2ERejectInvalidMountDescriptor(t *testing.T) {
 	if os.Getenv("E2E_INVALID_MOUNT_DESCRIPTOR_CHILD") == "1" {
 		err := e2eCheckFixtureHandoff("/nonexistent", "/nonexistent")
@@ -137,7 +187,7 @@ func TestE2ERejectInvalidMountDescriptor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer null.Close()
+	defer func() { _ = null.Close() }()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestE2ERejectInvalidMountDescriptor$")
 	cmd.ExtraFiles = []*os.File{null, null, null, null}
 	cmd.Env = append(os.Environ(), "E2E_INVALID_MOUNT_DESCRIPTOR_CHILD=1")
@@ -151,22 +201,17 @@ func TestE2EMountFixtureHandoff(t *testing.T) {
 	if childMode == "1" || childMode == "2" {
 		target := os.Getenv("E2E_MOUNT_FIXTURE_TARGET")
 		mountpoint := os.Getenv("E2E_MOUNT_FIXTURE_MOUNTPOINT")
-		if target == "/var/run/wireguard" && mountpoint == "/run" {
-			if err := e2eCheckWireGuardHandoff(); err != nil {
-				t.Fatal(err)
-			}
-		}
 		if err := e2eCheckFixtureHandoff(target, mountpoint); err != nil {
 			t.Fatal(err)
 		}
 		conn, err := net.Dial("unix", filepath.Join(target, "host.sock"))
 		if err == nil {
-			conn.Close()
+			_ = conn.Close()
 			t.Fatal("fixture host socket reachable")
 		}
 		f, err := os.OpenFile(filepath.Join(target, "forbidden"), os.O_CREATE|os.O_WRONLY, 0o600)
 		if err == nil {
-			f.Close()
+			_ = f.Close()
 			t.Fatal("fixture mount accepted a write")
 		}
 		if err := e2eCheckFixtureHandoff(target, mountpoint+"-wrong"); err == nil {
@@ -181,27 +226,39 @@ func TestE2EMountFixtureHandoff(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer file.Close()
+				defer func() { _ = file.Close() }()
 				files = append(files, file)
 			}
 			null, err := os.Open("/dev/null")
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer null.Close()
+			defer func() { _ = null.Close() }()
 			cmd := exec.Command(os.Args[0], "-test.run=^TestE2EMountFixtureHandoff$")
 			cmd.ExtraFiles = append([]*os.File{null, null, null}, files...)
 			cmd.Env = append(os.Environ(), "E2E_MOUNT_FIXTURE_CHILD=2")
-			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("daemon-like exec: %v: %s", err, output)
+			if _, err := e2eRunWithTimeout(t, e2eFixtureInvocationTimeout, cmd); err != nil {
+				t.Fatalf("daemon-like exec: %v", err)
 			}
 		}
 		return
 	}
-	if os.Getuid() == 0 {
-		t.Skip("fixture requires an unprivileged outer user")
-	}
-	base, err := os.MkdirTemp("/tmp", "wirelogd-45-handoff-fixture.")
+	// Both production layouts must run wherever the suite runs —
+	// including inside the runner's namespace, where the suite process is
+	// root in its user namespace and a nested user namespace is
+	// available, so neither layout may be skipped as root.
+	t.Run("tmp-fixture", func(t *testing.T) { runMountFixtureLayout(t, false) })
+	t.Run("run-fixture", func(t *testing.T) { runMountFixtureLayout(t, true) })
+}
+
+// runMountFixtureLayout runs one mount-fixture handoff in its own
+// disposable user/network/mount namespace: the plain tmp layout, or the
+// /var/run/wireguard layout the daemon's production socket path uses.
+func runMountFixtureLayout(t *testing.T, runLayout bool) {
+	t.Helper()
+	// The fixture tree honors TMPDIR: the helper validates the target
+	// against E2E_FIXTURE_ROOT, which defaults to /tmp.
+	base, err := os.MkdirTemp("", "wirelogd-45-handoff-fixture.")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +269,13 @@ func TestE2EMountFixtureHandoff(t *testing.T) {
 	}
 	mountMode := "--mount-fixture"
 	guardTarget := target
-	if os.Getenv("E2E_MOUNT_FIXTURE_RUN") == "1" {
+	childEnv := []string{
+		"E2E_MOUNT_FIXTURE_CHILD=1",
+		"E2E_MOUNT_FIXTURE_TARGET=" + guardTarget,
+		"E2E_MOUNT_FIXTURE_MOUNTPOINT=" + target,
+		"E2E_FIXTURE_ROOT=" + filepath.Dir(base),
+	}
+	if runLayout {
 		mountMode = "--mount-run-fixture"
 		if err := os.Mkdir(filepath.Join(target, "wireguard"), 0o700); err != nil {
 			t.Fatal(err)
@@ -224,32 +287,34 @@ func TestE2EMountFixtureHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		guardTarget = filepath.Join(base, "var", "run", "wireguard")
+		childEnv[1] = "E2E_MOUNT_FIXTURE_RUN=1"
+		childEnv = append(childEnv, "E2E_MOUNT_FIXTURE_TARGET="+guardTarget)
 	}
 	listener, err := net.Listen("unix", filepath.Join(guardTarget, "host.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	mnt, err := os.Open("/proc/thread-self/ns/mnt")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer mnt.Close()
+	defer func() { _ = mnt.Close() }()
 	netns, err := os.Open("/proc/thread-self/ns/net")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer netns.Close()
+	defer func() { _ = netns.Close() }()
 	// Reserve 3–5 so ExtraFiles assigns outer mount/net namespaces to 6–7.
 	null, err := os.Open("/dev/null")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer null.Close()
+	defer func() { _ = null.Close() }()
 	cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", "--mount", "--propagation", "unchanged", "bash", "scripts/e2e/namespace-helper.sh", mountMode, target, os.Args[0], "-test.run=^TestE2EMountFixtureHandoff$")
 	cmd.ExtraFiles = []*os.File{null, null, null, mnt, netns}
-	cmd.Env = append(os.Environ(), "E2E_MOUNT_FIXTURE_CHILD=1", "E2E_MOUNT_FIXTURE_TARGET="+guardTarget, "E2E_MOUNT_FIXTURE_MOUNTPOINT="+target)
-	if output, err := cmd.CombinedOutput(); err != nil {
+	cmd.Env = append(os.Environ(), childEnv...)
+	if output, err := e2eRunWithTimeout(t, e2eFixtureInvocationTimeout, cmd); err != nil {
 		t.Fatalf("fixture child: %v: %s", err, output)
 	}
 	if _, err := os.Lstat(filepath.Join(guardTarget, "host.sock")); err != nil {
@@ -264,7 +329,7 @@ func TestE2EMountFixtureHandoff(t *testing.T) {
 	}
 	conn, err := unixListener.Accept()
 	if err == nil {
-		conn.Close()
+		_ = conn.Close()
 		t.Fatal("outer fixture socket received a connection")
 	}
 	if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {

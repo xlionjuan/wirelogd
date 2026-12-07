@@ -29,6 +29,14 @@
 # PREREQUISITE marker, because the suite runs with -test.v so skip
 # messages reach the captured log.
 #
+# The unprivileged namespace probe is classified, not swallowed: only a
+# missing unshare or a known permission-family failure falls through to
+# the controlled-only fallback (or sudo), while an unexpected probe
+# failure is a FAIL that keeps the probe's original exit status. A
+# passing status is green only when every required test result appears
+# in the captured output — a missing result or kernel phase is a FAIL.
+# e2e_runner_test.go drives all of this through a stub environment.
+#
 # Usage: just test-e2e  (or scripts/e2e/run-e2e.sh)
 
 set -euo pipefail
@@ -47,7 +55,48 @@ fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
-if work="$(mktemp -d "${TMPDIR:-/tmp}/wirelogd-e2e.XXXXXX")"; then
+# The work dir holds executed binaries: the nested re-exec needs an
+# executable location. TMPDIR is honored when it can execute binaries;
+# when it cannot (for example noexec /tmp with TMPDIR pointing elsewhere,
+# or a noexec TMPDIR), the run falls back to /tmp, then /var/tmp, and
+# fails explicitly when no candidate works — never with a mysterious
+# exec failure inside the namespace.
+e2e_dir_executes() {
+    local dir="$1" probe
+    probe="$dir/.wirelogd-e2e-exec-probe.$$"
+    if ! printf '#!/bin/sh\nexit 0\n' > "$probe" 2>/dev/null; then
+        return 1
+    fi
+    if ! chmod +x "$probe" 2>/dev/null; then
+        rm -f -- "$probe"
+        return 1
+    fi
+    if ! "$probe" 2>/dev/null; then
+        rm -f -- "$probe"
+        return 1
+    fi
+    rm -f -- "$probe"
+    return 0
+}
+
+work_root_candidates=()
+if [ -n "${TMPDIR:-}" ]; then
+    work_root_candidates+=("$TMPDIR")
+fi
+work_root_candidates+=("/tmp" "/var/tmp")
+work_root=
+for candidate in "${work_root_candidates[@]}"; do
+    if e2e_dir_executes "$candidate"; then
+        work_root=$candidate
+        break
+    fi
+done
+if [ -z "$work_root" ]; then
+    echo "E2E REPORT: FAIL — no executable temporary directory found (tried: ${work_root_candidates[*]}); the nested re-exec needs one." >&2
+    exit 1
+fi
+
+if work="$(mktemp -d "$work_root/wirelogd-e2e.XXXXXX")"; then
     trap 'rm -rf "$work"' EXIT
 else
     status=$?
@@ -88,6 +137,39 @@ suite=("$work/wirelogd-e2e.test" -test.v -test.count=1 -test.timeout=30m)
 if "$smoke"; then
     suite+=(-test.run '^TestE2ERealKernelHandshakeAuditing$/(namespace_without_devices_emits_nothing|first_handshake_over_real_traffic)$')
 fi
+
+# Every result a full run must show. The kernel scenario and each of its
+# phases, the controlled-snapshot suite, and the isolation suites — a
+# passing status with any of these missing is a FAIL, never a green run
+# (see the classification below). e2e_runner_test.go mirrors this list:
+# its omission cases fail when the script requires less, and the
+# all-results case fails when it requires more.
+required_results=(
+    'TestE2ERealKernelHandshakeAuditing'
+    'TestE2ERealKernelHandshakeAuditing/namespace_without_devices_emits_nothing'
+    'TestE2ERealKernelHandshakeAuditing/first_handshake_over_real_traffic'
+    'TestE2ERealKernelHandshakeAuditing/responder_confirmed_by_empty_keepalive_without_payload'
+    'TestE2ERealKernelHandshakeAuditing/restart_over_existing_handshakes_does_not_replay'
+    'TestE2ERealKernelHandshakeAuditing/routine_rekey_within_the_threshold_is_suppressed'
+    'TestE2ERealKernelHandshakeAuditing/endpoint-only_change_emits_nothing'
+    'TestE2ERealKernelHandshakeAuditing/qualifying_handshake_gap_on_the_established_pair_is_logged'
+    "TestE2ERealKernelHandshakeAuditing/new_pair's_first_handshake_after_the_restart_is_logged"
+    'TestE2EControlledEdgeCases'
+    'TestE2EPairSetupCleansUpAfterPartialCreation'
+    'TestE2EAuditStreamParsing'
+    'TestE2ENamespaceFD'
+    'TestE2ENamespaceIdentity'
+    'TestE2ENamespaceHelperHandoff'
+    'TestE2ENamespaceHelperOpenFailure'
+    'TestE2ENamespaceDifferentProcess'
+    'TestE2EProbeCleanup'
+    'TestE2ERejectInvalidMountDescriptor'
+    'TestE2EMountFixtureHandoff/tmp-fixture'
+    'TestE2EMountFixtureHandoff/run-fixture'
+    'TestE2ESocketIsolationGuard'
+    'TestE2ESocketNamespaceProbeClassification'
+    'TestE2ERunnerClassification'
+)
 # Preserve the runner's original namespaces across unshare. The helper opens
 # the corresponding new descriptors after the private mount is installed.
 exec 6</proc/thread-self/ns/mnt
@@ -115,22 +197,56 @@ report_fail() {
     echo "E2E REPORT: FAIL — the e2e suite exited with status $1; the full output is above." >&2
 }
 
-status=0
-if [ "$(id -u)" -eq 0 ]; then
-    echo "==> running the e2e suite as root in a fresh network namespace"
-    run_suite unshare --net --mount --propagation unchanged "${namespace_helper[@]}" "${suite[@]}" || status=$?
-elif unshare --user --map-root-user --net --mount --propagation unchanged true 2>/dev/null; then
-    echo "==> running the e2e suite through an unprivileged user + network namespace"
-    run_suite unshare --user --map-root-user --net --mount --propagation unchanged "${namespace_helper[@]}" "${suite[@]}" || status=$?
-elif "$smoke"; then
-    echo 'E2E REPORT: UNMET PREREQUISITE — unprivileged namespaces unavailable for kernel smoke.' >&2
-    exit 77
-elif sudo -n true 2>/dev/null; then
-    echo "==> running the e2e suite through sudo in a fresh network namespace"
-    # sudo may close inherited descriptors: open the pre-unshare namespace
-    # descriptors after sudo and before unshare, rather than relying on -C.
-    run_suite sudo -n env PATH="$PATH" E2E_WIRELOGD_BIN="$E2E_WIRELOGD_BIN" bash -c 'set -e; exec 6</proc/thread-self/ns/mnt; exec 7</proc/thread-self/ns/net; exec unshare --net --mount --propagation unchanged "$@"' bash "${namespace_helper[@]}" "${suite[@]}" || status=$?
-else
+# e2e_probe_unpriv_namespaces classifies the unprivileged namespace
+# probe instead of treating every failure as "unavailable":
+#
+#   0    — nested user/network namespaces are available;
+#   1    — a known unavailable prerequisite: missing unshare, or a
+#          permission-family failure the kernel reports for namespace
+#          creation (the same families the Go probe accepts);
+#   other — an unexpected probe failure; the caller must report FAIL
+#          with the ORIGINAL exit status, never a skip or UNMET.
+#
+# e2e_probe_original_status carries that original status to the caller.
+e2e_probe_original_status=0
+e2e_probe_unpriv_namespaces() {
+    if ! command -v unshare >/dev/null 2>&1; then
+        return 1
+    fi
+    local message probe_status=0
+    message=$(unshare --user --map-root-user --net --mount --propagation unchanged true 2>&1) || probe_status=$?
+    if [ "$probe_status" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$probe_status" -eq 127 ]; then
+        # command not found: the binary is broken or missing — a known
+        # unavailable prerequisite, same as the command -v check above.
+        return 1
+    fi
+    if [ "$probe_status" -ne 1 ]; then
+        e2e_probe_original_status=$probe_status
+        return 199
+    fi
+    case $message in
+        *"unshare failed: Operation not permitted"|\
+        *"unshare failed: Permission denied"|\
+        *"unshare failed: No space left on device"|\
+        *"write failed /proc/self/uid_map: Operation not permitted"|\
+        *"write failed /proc/self/uid_map: Permission denied"|\
+        *"write failed /proc/self/setgroups: Permission denied")
+            return 1 ;;
+        *)
+            echo "unexpected namespace probe failure (exit 1): $message" >&2
+            e2e_probe_original_status=$probe_status
+            return 199 ;;
+    esac
+}
+
+# run_controlled_only_fallback runs the controlled-snapshot suite with no
+# namespace path and exits 77 when it succeeds: the kernel scenario is
+# NOT green and the report says so. A failing fallback keeps its own
+# exit code under an explicit FAIL.
+run_controlled_only_fallback() {
     echo "No privilege path to a dedicated network namespace." >&2
     echo "  Tried: root, unshare --user --map-root-user --net, passwordless sudo." >&2
     echo "  The kernel WireGuard scenario needs CAP_NET_ADMIN over a throwaway" >&2
@@ -143,6 +259,39 @@ else
     fi
     echo "E2E REPORT: UNMET PREREQUISITE — no privilege path to a dedicated network namespace." >&2
     exit 77
+}
+
+status=0
+if [ "$(id -u)" -eq 0 ]; then
+    echo "==> running the e2e suite as root in a fresh network namespace"
+    run_suite unshare --net --mount --propagation unchanged "${namespace_helper[@]}" "${suite[@]}" || status=$?
+else
+    probe_status=0
+    e2e_probe_unpriv_namespaces || probe_status=$?
+    if [ "$probe_status" -eq 0 ]; then
+        echo "==> running the e2e suite through an unprivileged user + network namespace"
+        run_suite unshare --user --map-root-user --net --mount --propagation unchanged "${namespace_helper[@]}" "${suite[@]}" || status=$?
+    elif [ "$probe_status" -eq 1 ]; then
+        if "$smoke"; then
+            echo 'E2E REPORT: UNMET PREREQUISITE — unprivileged namespaces unavailable for kernel smoke.' >&2
+            exit 77
+        elif ! command -v unshare >/dev/null 2>&1; then
+            # The sudo path needs unshare too, so a missing unshare
+            # falls through to the controlled-only fallback instead of
+            # exiting early.
+            run_controlled_only_fallback
+        elif sudo -n true 2>/dev/null; then
+            echo "==> running the e2e suite through sudo in a fresh network namespace"
+            # sudo may close inherited descriptors: open the pre-unshare namespace
+            # descriptors after sudo and before unshare, rather than relying on -C.
+            run_suite sudo -n env PATH="$PATH" E2E_WIRELOGD_BIN="$E2E_WIRELOGD_BIN" bash -c 'set -e; exec 6</proc/thread-self/ns/mnt; exec 7</proc/thread-self/ns/net; exec unshare --net --mount --propagation unchanged "$@"' bash "${namespace_helper[@]}" "${suite[@]}" || status=$?
+        else
+            run_controlled_only_fallback
+        fi
+    else
+        echo "E2E REPORT: FAIL — the unprivileged namespace probe failed unexpectedly (exit $e2e_probe_original_status); only known permission-family failures classify as unavailable." >&2
+        exit "$e2e_probe_original_status"
+    fi
 fi
 
 # A failing suite keeps its own nonzero exit code and gets an explicit
@@ -166,12 +315,38 @@ else
 fi
 if "$smoke"; then
     for phase in namespace_without_devices_emits_nothing first_handshake_over_real_traffic; do
-        if ! grep -Fq -- "--- PASS: TestE2ERealKernelHandshakeAuditing/$phase " "$report"; then
+        if grep -Fq -- "--- PASS: TestE2ERealKernelHandshakeAuditing/$phase " "$report"; then
+            :
+        else
+            grep_status=$?
+            if [ "$grep_status" -ne 1 ]; then
+                echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
+                exit "$grep_status"
+            fi
             echo "E2E REPORT: FAIL — kernel smoke phase $phase did not pass." >&2
             exit 1
         fi
     done
     echo 'E2E REPORT: PARTIAL — kernel smoke passed; the full suite did not run.'
 else
+    # A passing status is green only when every required test result —
+    # the kernel scenario and each of its phases, plus the controlled,
+    # fixture and isolation suites — is present in the captured output.
+    # A missing result (a wrong filter, a misbuilt binary, a silent skip
+    # without the UNMET marker) is a FAIL, never a green run. Grep read
+    # errors keep their own status instead of masquerading as "missing".
+    for name in "${required_results[@]}"; do
+        if grep -Fq -- "--- PASS: $name " "$report"; then
+            :
+        else
+            grep_status=$?
+            if [ "$grep_status" -ne 1 ]; then
+                echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
+                exit "$grep_status"
+            fi
+            echo "E2E REPORT: FAIL — required test result missing: $name" >&2
+            exit 1
+        fi
+    done
     echo "E2E REPORT: PASS — the kernel WireGuard scenario ran to completion."
 fi

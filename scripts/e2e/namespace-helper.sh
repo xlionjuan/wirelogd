@@ -41,10 +41,18 @@ if [[ ${1:-} == --mount-fixture || ${1:-} == --mount-run-fixture ]]; then
     target=${1:?missing fixture target}
     shift
     [[ $# -gt 0 ]] || { echo 'missing fixture child' >&2; exit 1; }
-    [[ $target == /tmp/wirelogd-45-handoff-fixture.*/target ]] || exit 1
+    # The fixture tree honors TMPDIR through E2E_FIXTURE_ROOT (default
+    # /tmp): the target must sit in the reserved handoff-fixture prefix
+    # under that root, never anywhere else on the system.
+    [[ $target == "${E2E_FIXTURE_ROOT:-/tmp}"/wirelogd-45-handoff-fixture.*/target ]] || exit 1
     [[ -d $target && ! -L $target && $(readlink -e -- "$target") == "$target" ]] || exit 1
+    # One root mapping is required: an unprivileged outer user, or the
+    # root-in-user-namespace mapping the runner's own suite runs with —
+    # both confine every mount to the disposable namespace. A
+    # multi-range or full-range mapping (no user namespace at all) is
+    # still rejected.
     read -r inside outside count rest < /proc/self/uid_map
-    [[ $inside == 0 && $outside =~ ^[0-9]+$ && $outside -gt 0 && $count == 1 && -z ${rest:-} ]] || exit 1
+    [[ $inside == 0 && $outside =~ ^[0-9]+$ && $count == 1 && -z ${rest:-} ]] || exit 1
     check_outer_namespaces
     mount_private_tmpfs "$target"
     if [[ $mode == --mount-run-fixture ]]; then

@@ -42,6 +42,14 @@ and runs the prebuilt test binary inside it:
 | Passwordless sudo | `sudo -n ... unshare --net --mount --propagation unchanged` | CI path; not validated here |
 | None of these | — | In full mode, the script runs only the controlled-snapshot suite and exits 77 if it succeeds; in smoke mode, it exits 77 without running tests |
 
+The work directory holds executed binaries, so the runner needs an
+executable temporary location: TMPDIR is honored when it can execute a
+probe binary, and when it cannot (a `noexec` mount), the runner falls
+back to `/tmp`, then `/var/tmp`, failing with an explicit `E2E REPORT:
+FAIL` when no candidate works. The daemon and the e2e test binary are
+built into that directory, and the suite's own temporary data keeps
+following TMPDIR.
+
 Before `unshare`, the runner opens the original mount and network
 namespace descriptors as FDs 6 and 7. In the new namespaces, the trusted
 helper first makes mount propagation private, masks `/run` with read-only
@@ -52,39 +60,76 @@ their identity against the executing thread, and the actual socket-path mount.
 Missing, invalid or mismatched descriptors fail closed. The sudo
 path opens FDs 6 and 7 after sudo but before unshare; it is not validated.
 
-The socket-isolation regression separately probes whether its required nested
-user, network and mount namespaces are available. A known unavailable
-prerequisite is reported as `UNMET PREREQUISITE` and skipped, not counted as
-verified; unexpected probe errors and any later helper or guard failures fail.
+The mount-fixture regression runs in both layouts as required suite
+results — the plain tmp layout and the `/var/run/wireguard` layout the
+daemon's production socket path uses (`TestE2EMountFixtureHandoff`'s
+`tmp-fixture` and `run-fixture` subtests) — wherever the suite runs,
+including inside the runner's namespace: there the suite process is root
+in its user namespace, and the helper accepts that single root-mapped
+user namespace so the fixture handoff is exercised on privileged paths
+too. Each fixture invocation carries a timeout, so a wedged launcher is
+killed with its output instead of hanging the suite until the 30-minute
+test ceiling.
+
+The socket-isolation regression passes the full namespace handoff
+explicitly (FD 3 for the scenario's network namespace, FDs 6–9 for the
+outer and inner mount/net namespaces) rather than relying on
+inheritance, asserts the precise refusal reason (`refusing kernel E2E:
+socket isolation is not verified: /var/run is not the expected
+symlink`), and was checked by mutation: with the socket-path guard
+disabled, the inner runs stop refusing and the regression fails, so the
+test has teeth. It separately probes whether its required nested user,
+network and mount namespaces are available: a known unavailable
+prerequisite is reported as `UNMET PREREQUISITE` and skipped, not
+counted as verified, while unexpected probe errors and any later helper
+or guard failures fail. The kernel scenario's scratch-interface probe
+classifies the same way: permission failures, a leftover probe
+interface and a kernel without full WireGuard support are unmet
+prerequisites; an unexpected `ip` failure fails the scenario with its
+reason.
 
 This is protection against accidental misuse, not a security boundary:
 a malicious same-privilege actor controlling the launcher or descriptor
 can supply the current namespace and defeat the check. Run only through
 the trusted runner and do not fabricate the descriptor for direct tests.
 
-Every outcome reaches one classification. A build failure, an unshare
-that cannot start the namespace at suite time, or a failing suite
-prints `E2E REPORT: FAIL` and keeps its own nonzero exit code. A
+Every outcome reaches one classification (`e2e_runner_test.go` drives
+all of these through a hermetic stub environment). A build failure, an
+unshare that cannot start the namespace at suite time, or a failing
+suite prints `E2E REPORT: FAIL` and keeps its own nonzero exit code. A
 passing privileged run is still checked for skipped kernel scenarios:
 the full privileged suite runs with `-test.v` — `go test` prints
 `t.Skipf` messages only in verbose mode, so without it a skipped
 kernel scenario would be invisible and the run would look green —
 and the script greps the captured log for the `UNMET PREREQUISITE`
-marker, exiting 77 on any hit. A missing, invalid or mismatched namespace
-descriptor is instead a test failure: the runner reports `FAIL`, normally
-with exit 1. A successfully established namespace may still be unable to run
-a kernel scenario for another reason (for example a kernel without the
-WireGuard module). When a completed suite reports an unmet prerequisite,
-the runner exits 77 only after the test process succeeds; this is not a
-full verification pass because at least one required check was skipped.
-In full mode with no privilege path, the controlled-only fallback runs
-without verbose output and exits 77 only if it succeeds; a failure keeps
-its own status. For a non-root smoke run, if unprivileged namespaces are
-unavailable, the runner exits 77 before starting any tests and does not try
-sudo. GitHub's `E2E` workflow (`workflow_dispatch`,
-`.github/workflows/e2e.yml`) runs the same recipe on a hosted runner,
-where the sudo path applies; there is no separate workflow precheck,
-so the runner alone classifies the result.
+marker, exiting 77 on any hit. A passing status is additionally green
+only when every required test result appears in the captured output —
+the kernel scenario and each of its phases, the controlled-snapshot
+suite, and the fixture and isolation suites; a missing result is a
+`FAIL`, never a silent green. Reading the captured log preserves the
+read error's status instead of masquerading as "missing". A missing,
+invalid or mismatched namespace descriptor is instead a test failure:
+the runner reports `FAIL`, normally with exit 1. A successfully
+established namespace may still be unable to run a kernel scenario for
+another reason (for example a kernel without the WireGuard module).
+When a completed suite reports an unmet prerequisite, the runner exits
+77 only after the test process succeeds; this is not a full
+verification pass because at least one required check was skipped. The
+unprivileged namespace probe is classified, not swallowed: a missing
+`unshare` (which also disqualifies the sudo path) or a known
+permission-family failure falls through to the controlled-only
+fallback, while an unexpected probe failure is a `FAIL` that keeps the
+probe's original exit status. In full mode with no privilege path, the
+controlled-only fallback runs without verbose output and exits 77 only
+if it succeeds; a failure keeps its own status. For a non-root smoke
+run, if unprivileged namespaces are unavailable, the runner exits 77
+before starting any tests and does not try sudo. GitHub's `E2E`
+workflow (`workflow_dispatch`, `.github/workflows/e2e.yml`) runs the
+same recipe on a hosted runner, where the sudo path applies; there is
+no separate workflow precheck, so the runner alone classifies the
+result. The root and sudo privilege paths themselves, and the fixture
+handoff as root, have not been validated locally — no root or
+passwordless-sudo environment was available.
 
 ## Scenarios
 

@@ -24,9 +24,15 @@ build:
 test:
     go test -race -shuffle=on ./...
 
-# Run E2E tests (build tag `e2e`; privileged environment, manual only)
+# Run E2E tests (build tag `e2e`; manual dispatch, privileged environment).
+# The runner script builds the daemon and the race-instrumented test
+# binary before isolation, provisions one throwaway network namespace
+# through the strongest available privilege path (root, unprivileged
+# user namespaces, or sudo), confirms that isolation to the tests, and
+# classifies every outcome explicitly: unmet prerequisite exits 77
+# instead of faking a green run (#27). See docs/e2e-verification.md.
 test-e2e:
-    go test -race -tags=e2e -count=1 ./...
+    ./scripts/e2e/run-e2e.sh
 
 # Run golangci-lint
 lint:

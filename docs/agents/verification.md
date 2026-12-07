@@ -14,10 +14,30 @@
 - If `golangci-lint` is unavailable, run `go vet ./...` as the fallback
   static check, skip `lint` and `fmt-check`, and state in the PR body that
   the linter itself could not be run.
-- Do not treat E2E as a pre-completion requirement. `just test-e2e` needs a
-  privileged WireGuard environment; it is dispatched manually through the
-  `E2E` workflow and currently has no tagged tests. The real-environment
-  setup is tracked in #27.
+- **Isolation:** kernel entrypoints validate the private mount and network
+  namespace handoff before wgctrl, ip, or daemon startup. A shorter
+  `scripts/e2e/run-e2e.sh --kernel-smoke` run reports only a partial result;
+  it does not replace the full suite. See `docs/e2e-verification.md`.
+- Do not treat E2E as a pre-completion requirement. `just test-e2e` runs
+  the tagged E2E suite through `scripts/e2e/run-e2e.sh`, which builds
+  the daemon and the race-instrumented test binary outside isolation,
+  provisions a throwaway network namespace via the strongest available
+  privilege path (root, unprivileged user namespaces, or sudo), and
+  classifies every outcome explicitly: an unmet prerequisite — exit 77 —
+  instead of faking a green run, and a build or suite failure (including
+  an unshare that cannot start the namespace) reported as `E2E REPORT:
+  FAIL` with its own nonzero status kept. The full privileged suite
+  runs with `-test.v` so the test binary actually prints the
+  `UNMET PREREQUISITE` skip messages, and the script exits 77 both
+  when no privilege path exists and when its grep finds the marker in
+  the captured output —
+  a privilege path that exists but still cannot run a kernel scenario
+  (for example a kernel without the WireGuard module). Exit 77
+  therefore describes a run whose tests succeeded; failures keep
+  their own status, and the verbose, marker-grepped flow applies to
+  the privileged suite, not the non-verbose controlled-only fallback.
+  It is dispatched manually through the `E2E` workflow; see
+  `docs/e2e-verification.md` for the scenario list.
 
 ## Recipes and CI entry points
 
@@ -28,7 +48,7 @@
 | `lint` | `golangci-lint run --timeout 5m` | `ci.yml` job `lint` |
 | `fmt-check` | `golangci-lint fmt --diff` | `ci.yml` job `lint` |
 | `vulncheck` | `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` | `ci.yml` job `vulncheck` |
-| `test-e2e` | `go test -race -tags=e2e -count=1 ./...` | `e2e.yml`, manual dispatch only |
+| `test-e2e` | `scripts/e2e/run-e2e.sh`, which builds the daemon and the race-instrumented test binary outside isolation and runs the prebuilt binary (`-test.v`, 30-minute ceiling) inside a provisioned network namespace | `e2e.yml`, manual dispatch only |
 | `vet` | `go vet ./...` | `just verify`; in CI the `govet` linter inside `lint` covers it |
 | `deps` | `go mod download` + `go mod verify` | `just verify` |
 | `mod-tidy` | `go mod tidy -diff` | `just verify` |

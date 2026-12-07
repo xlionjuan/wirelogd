@@ -35,27 +35,207 @@ Usage of ./build/wirelogd-darwin-arm64:
         wireguard handshake timeout in seconds
 ```
 
+With the packaged unit's sandboxing in mind for `-log-destination`:
+`ProtectSystem=full` makes `/usr` and `/etc` read-only,
+`PrivateTmp=yes` redirects `/tmp` and `/var/tmp` to per-service
+directories, and `ProtectHome=yes` hides `/home`, `/root` and
+`/run/user`. A file log destination must therefore live somewhere the
+service can write and still see — under `/var`, for example, with
+permissions for the `wirelogd` account. The daemon aborts at startup
+when it cannot open its log destination, so the default `stdout` (JSON
+Lines into the journal) is the supported setup for the packaged
+service.
+
 ## Installation
 
 ### Sources
 
+Build the binary first, then run the install recipe as root:
+
 ```
-$ git clone <repo-url> <dest-path>
-$ cd <dest-path>
 $ just build
-$ sudo install -Dm755 wirelogd /usr/local/bin/wirelogd
-$ sudo install -Dm644 man/wirelogd.1 /usr/local/share/man/man1/wirelogd.1
-$ sudo install -Dm644 contrib/config.json /usr/local/share/wirelogd/config.json
-$ sudo install -Dm644 contrib/wirelogd.service /usr/local/share/wirelogd/wirelogd.service
-$ sudo sed -i -e 's|/usr|/usr/local|g' /usr/local/share/wirelogd/wirelogd.service
-$ sudo mkdir -p /etc/wirelogd
-$ sudo cp /usr/local/share/wirelogd/config.json /etc/wirelogd
-$ sudo cp /usr/local/share/wirelogd/wirelogd.service /etc/systemd/system/
-$ sudo useradd --home-dir /var/run/wirelogd --shell /usr/sbin/nologin --system --user-group wirelogd
-$ sudo setfacl -m u:wirelogd:rX,g:wirelogd:rX /etc/wireguard
-$ sudo systemctl daemon-reload
-$ sudo systemctl enable --now wirelogd.service
+$ sudo just install          # default prefix: /usr/local
+$ sudo just install /usr     # the prefix is positional
 ```
+
+The prefix must be a non-empty absolute path built from letters, digits
+and the characters `/ . _ + -`, and it must not resolve to `/` or start
+with `//`. Unless the prefix is literally `/usr`, the recipes reject
+prefix-derived destination directories that resolve to `/usr/bin` or
+inside it, including through symlinks. A missing path component inside
+`/usr/bin` is also rejected even if a later `..` cancels it. They reject
+invalid prefixes before
+touching the system. The prefix is interpolated into shell code, a sed
+replacement and the unit's `ExecStart` line, so whitespace
+(`wire log`), metacharacters (`a&b`), an empty value or a relative path
+would otherwise corrupt the installation or produce a unit systemd
+rejects, and a `/` or `//bin` prefix resolves into the distribution's
+merged `/usr` tree (`//bin` is `/usr/bin`), writing over or deleting
+package-managed files. The unit's `ProtectHome=yes` and
+`PrivateTmp=yes` also hide `/home`, `/root` and `/run/user` and give
+the service a private `/tmp` and `/var/tmp` (the host's are invisible
+to it), so while a prefix under those trees is accepted, the service
+cannot execute the binary from there — keep source-install prefixes
+under `/usr`, `/opt` or similar trees.
+
+The recipe installs the built executable, the manual page, the sample
+configuration and the systemd unit, creates the `wirelogd` system
+account when missing (adopting a pre-existing `wirelogd` account or
+group of the same name), bootstraps the live configuration, and, when
+systemd runs as PID 1, enables and starts the service:
+
+| Artifact | Path (default prefix) |
+| --- | --- |
+| executable | `/usr/local/bin/wirelogd` |
+| manual page | `/usr/local/share/man/man1/wirelogd.1` |
+| sample configuration | `/usr/local/share/wirelogd/config.json` |
+| systemd unit | `/etc/systemd/system/wirelogd.service` |
+
+The unit always goes to `/etc/systemd/system`, which every systemd searches
+independently of the prefix; its `ExecStart` is rendered for the chosen
+prefix, and the other artifacts move with it. Note that
+`systemctl enable --now` starts the unit only when it is not already
+active: re-running the recipe or switching prefixes does not restart a
+running service, so the old executable keeps running until you run
+`systemctl restart wirelogd` (the verification doc records the
+`MainPID` procedure that proves the switch).
+
+The live configuration is `/etc/wirelogd/wirelogd.json`. It is created
+only when absent — a dangling symlink in its place counts as present
+and is never replaced — and never overwritten, so re-installing or
+upgrading preserves local configuration. An installation made with the
+old layout — whose unit read `/etc/wirelogd/config.json` as its live
+configuration — is migrated on the next `just install`: that file is
+adopted as the live configuration when no live file exists yet,
+keeping its own permissions and ownership. The install recipe prepares
+the copy privately and links it into place once complete. It keeps the
+legacy file and the existing configuration directory's metadata. The
+configuration directory and any legacy file being copied must be real,
+root-owned paths writable only by root. When no live file exists, a
+pending Debian migration must be completed or reconciled before source
+installation; the recipe does not replace the executable or unit if
+configuration preparation or the later recheck fails. It prepares the
+executable privately before that recheck and publishes it afterwards
+with a same-filesystem rename, so a failed or partial write cannot
+truncate the existing executable.
+An interrupted source migration keeps a
+private publication witness. If the legacy file and that published copy
+differ in content, mode, numeric owner/group or POSIX access ACL on retry,
+installation stops for the administrator to reconcile both; neither is
+overwritten. After the unit is updated, the witness is atomically retired;
+interrupted cleanup can leave a root-only `.wirelogd-source-retired.*`
+directory for secure inspection. Source migration comparison requires GNU
+tar with POSIX ACL support. The sample itself is refreshed on
+re-install, so new defaults stay visible.
+
+`just uninstall` removes the installed files, including the unit
+file — with or without a running systemd manager. File removal
+completes before the final `daemon-reload`: when the manager fails
+that reload, every installed file is already gone and the manager
+error is what the recipe reports. Stopping and
+disabling the service happens only when systemd runs as PID 1:
+without a manager there is nothing to stop or disable, and a wants
+symlink left by an earlier enable may remain on disk under
+`/etc/systemd/system/multi-user.target.wants/`; it points at the
+removed unit, so it changes nothing, but delete it manually to leave
+no trace. Pass the same prefix you installed with
+(`just uninstall /opt/wl`). It preserves the service account and the
+live configuration.
+
+### Debian package
+
+The Debian package ships the executable to `/usr/bin/wirelogd`, the unit
+to `/usr/lib/systemd/system/wirelogd.service`, the manual page to
+`/usr/share/man/man1/wirelogd.1` and the sample configuration to
+`/usr/share/wirelogd/config.json`. The post-install script creates the
+`wirelogd` system account and its group, adopting a pre-existing account
+or group of the same name instead of failing, and bootstraps
+`/etc/wirelogd/wirelogd.json` from the sample on first install.
+
+On first install the unit is enabled through `deb-systemd-helper`: it
+applies the preset policy when a `systemctl` is available (without one
+it enables unconditionally), records its state and runs even without a
+systemd manager. The service is started through `deb-systemd-invoke`,
+which the `policy-rc.d` policy can veto and which only acts when
+systemd runs as PID 1 (inside stock Debian containers that policy
+denies the start by design).
+
+Upgrades from the old layout — whose live configuration lived in
+`/etc/wirelogd/config.json` as a regular package file — migrate that
+file to `/etc/wirelogd/wirelogd.json`. Before unpack, preinst saves the
+file and its parent directory's metadata in a root-only archive under
+`/var/lib/.wirelogd-config-migration-v1`. Unpack may remove the old path
+and its directory. A failed unpack retains the archive. A retry refreshes
+it from the current legacy file, even if a live path already exists.
+Before replacing a different archive, preinst preserves the earlier
+version as a root-only `previous-<digest>.tar` in the migration directory.
+The live path is not replaced.
+
+Configure restores the old directory's ownership, permissions and ACLs
+if the directory is missing. An existing directory keeps its metadata.
+Configure publishes the complete file with its original metadata via
+a hard link and removes the archive once publication is durable. A retry
+can recognize a link it previously published. If a different live path
+exists, including a dangling symlink, configure keeps it and normally
+succeeds, retaining the archive for the administrator to reconcile
+securely. If a symlink resolves to the removed legacy file, configure
+instead stops until its target is restored or the paths are reconciled;
+the symlink and archive remain untouched, and so does a symlink whose
+resolution itself fails. An
+unrecognized same-name publication object still stops configure without
+changing either object. If the existing directory's access settings differ
+from the archive,
+configure stops before publication. Migration also stops on unsafe or
+unrecognized state, such as a previous
+`/var/lib/wirelogd/pending-config.json`; move that object aside securely
+after checking its contents and retry. Migration requires real,
+root-owned directories and a regular legacy file writable only by root.
+
+Purge preserves migration archives, live configuration and unrelated
+administrator files; recover and remove the archives manually when no
+longer needed. A damaged archive does not block helper-state cleanup.
+Failed or interrupted attempts can leave root-only scratch copies under
+`/var/lib` or `/etc`.
+After verifying the live configuration or recovering the archive,
+administrators can inspect and remove those copies securely. Without an
+archive or a live file, configure stops if it finds a prepared
+publication copy, so that copy can be checked before bootstrapping.
+The packaged sample under `/usr/share` refreshes on every upgrade.
+
+An upgrade never re-applies the preset policy: the enable state the
+administrator left on disk — the unit's wants symlink — is kept exactly
+as-is and only registered with `deb-systemd-helper update-state`.
+With `systemctl` available, later helper enable operations honour the
+registered disk state instead of the preset; without it, helper enable
+may recreate the wants symlink. Disabling or enabling between unpack
+and configure itself sticks. The service restart goes through `deb-systemd-invoke
+try-restart`, which only acts when systemd runs as PID 1, can be
+vetoed by `policy-rc.d`, and only restarts a service that is running:
+a stopped service stays stopped, and a disabled but running service
+restarts like any other running service. The maintainer scripts
+tolerate failures of the reload, state-registration and restart steps
+(`|| true`) so a failed helper never fails the configure — confirm the
+running state through the journal after upgrading. One configure
+failure is deliberate: when systemd runs as PID 1 and a unit override
+or drop-in still reads `/etc/wirelogd/config.json` while that path no
+longer exists, configure stops with a diagnostic instead of restarting
+the service into a missing-configuration failure. Repoint the override
+to `/etc/wirelogd/wirelogd.json` and run
+`dpkg --configure wirelogd` to complete the upgrade; as long as the
+legacy path still exists, an override referencing it keeps configure
+going, because the service it defines can still start.
+
+Neither installation path requires `/etc/wireguard`, `setfacl` or a
+sudoers rule: the daemon queries the kernel over Netlink as the dedicated
+`wirelogd` account, and the unit grants it exactly `CAP_NET_ADMIN` through
+ambient capabilities.
+
+> **Never set `NLDEBUG` for a production service.** A non-empty `NLDEBUG`
+> turns on raw Netlink debug logging that dumps WireGuard key material to
+> stderr. While the unit's `UnsetEnvironment=NLDEBUG` is in effect, the
+> journal never receives raw Netlink traffic from this service; a process
+> started outside the unit, or a unit copy without that directive, does
+> not get the guarantee.
 
 ## Configuration
 

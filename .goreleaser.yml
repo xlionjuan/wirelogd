@@ -12,6 +12,7 @@ builds:
 
 nfpms:
   - package_name: "wirelogd"
+    bindir: "/usr/bin"
     homepage: "https://git.sr.ht/~nka/wirelogd"
     description: "Wirelogd is a logging daemon for WireGuard."
     maintainer: "Nicolas Karolak <nicolas@karolak.fr>"
@@ -22,12 +23,14 @@ nfpms:
       - "acl"
     contents:
       - src: "contrib/wirelogd.service"
-        dst: "/lib/systemd/system/wirelogd.service"
+        dst: "/usr/lib/systemd/system/wirelogd.service"
       - src: "contrib/config.json"
-        dst: "/etc/wirelogd/config.json"
+        dst: "/usr/share/wirelogd/config.json"
       - src: "man/wirelogd.1"
         dst: "/usr/share/man/man1/wirelogd.1"
       - src: "LICENSE"
         dst: "/usr/share/licenses/wirelogd/LICENSE"
     scripts:
+      preinstall: "contrib/preinstall-deb.sh"
       postinstall: "contrib/postinstall-deb.sh"
+      postremove: "contrib/postremove-deb.sh"

@@ -29,9 +29,10 @@
 # PREREQUISITE marker, because the suite runs with -test.v so skip
 # messages reach the captured log.
 #
-# The unprivileged namespace probe is classified, not swallowed: only a
-# missing unshare or a known permission-family failure falls through to
-# the controlled-only fallback (or sudo), while an unexpected probe
+# The unprivileged namespace probe is classified, not swallowed: a
+# known permission-family failure falls through to the sudo path or the
+# controlled-only fallback, a missing unshare goes straight to the
+# fallback (the sudo path needs unshare too), and an unexpected probe
 # failure is a FAIL that keeps the probe's original exit status. A
 # passing status is green only when every required test result appears
 # in the captured output — a missing result or kernel phase is a FAIL.
@@ -201,17 +202,19 @@ report_fail() {
 # probe instead of treating every failure as "unavailable":
 #
 #   0    — nested user/network namespaces are available;
-#   1    — a known unavailable prerequisite: missing unshare, or a
-#          permission-family failure the kernel reports for namespace
-#          creation (the same families the Go probe accepts);
-#   other — an unexpected probe failure; the caller must report FAIL
+#   1    — a permission-family failure the kernel reports for namespace
+#          creation (the same families the Go probe accepts): a sudo
+#          path may still reach a namespace;
+#   2    — unshare is missing or broken: no namespace path can work,
+#          passwordless sudo included;
+#   199  — an unexpected probe failure; the caller must report FAIL
 #          with the ORIGINAL exit status, never a skip or UNMET.
 #
 # e2e_probe_original_status carries that original status to the caller.
 e2e_probe_original_status=0
 e2e_probe_unpriv_namespaces() {
     if ! command -v unshare >/dev/null 2>&1; then
-        return 1
+        return 2
     fi
     local message probe_status=0
     message=$(unshare --user --map-root-user --net --mount --propagation unchanged true 2>&1) || probe_status=$?
@@ -219,9 +222,9 @@ e2e_probe_unpriv_namespaces() {
         return 0
     fi
     if [ "$probe_status" -eq 127 ]; then
-        # command not found: the binary is broken or missing — a known
-        # unavailable prerequisite, same as the command -v check above.
-        return 1
+        # command not found: the binary is broken or missing — no
+        # namespace path can work, sudo included.
+        return 2
     fi
     if [ "$probe_status" -ne 1 ]; then
         e2e_probe_original_status=$probe_status
@@ -240,6 +243,14 @@ e2e_probe_unpriv_namespaces() {
             e2e_probe_original_status=$probe_status
             return 199 ;;
     esac
+}
+
+# unmet_smoke_exit reports the smoke-mode UNMET classification: kernel
+# smoke needs a namespace path and none is available, so it exits 77
+# without running a suite that could only look green.
+unmet_smoke_exit() {
+    echo 'E2E REPORT: UNMET PREREQUISITE — unprivileged namespaces unavailable for kernel smoke.' >&2
+    exit 77
 }
 
 # run_controlled_only_fallback runs the controlled-snapshot suite with no
@@ -273,13 +284,7 @@ else
         run_suite unshare --user --map-root-user --net --mount --propagation unchanged "${namespace_helper[@]}" "${suite[@]}" || status=$?
     elif [ "$probe_status" -eq 1 ]; then
         if "$smoke"; then
-            echo 'E2E REPORT: UNMET PREREQUISITE — unprivileged namespaces unavailable for kernel smoke.' >&2
-            exit 77
-        elif ! command -v unshare >/dev/null 2>&1; then
-            # The sudo path needs unshare too, so a missing unshare
-            # falls through to the controlled-only fallback instead of
-            # exiting early.
-            run_controlled_only_fallback
+            unmet_smoke_exit
         elif sudo -n true 2>/dev/null; then
             echo "==> running the e2e suite through sudo in a fresh network namespace"
             # sudo may close inherited descriptors: open the pre-unshare namespace
@@ -288,6 +293,14 @@ else
         else
             run_controlled_only_fallback
         fi
+    elif [ "$probe_status" -eq 2 ]; then
+        # unshare is missing or broken: the sudo path needs unshare too,
+        # so no namespace path can work — the smoke UNMET exit or the
+        # controlled-only fallback is the only honest outcome.
+        if "$smoke"; then
+            unmet_smoke_exit
+        fi
+        run_controlled_only_fallback
     else
         echo "E2E REPORT: FAIL — the unprivileged namespace probe failed unexpectedly (exit $e2e_probe_original_status); only known permission-family failures classify as unavailable." >&2
         exit "$e2e_probe_original_status"
@@ -303,26 +316,39 @@ if [ "$status" -ne 0 ]; then
     report_fail "$status"
     exit "$status"
 fi
-if grep -q 'UNMET PREREQUISITE' "$report"; then
+# find_passing_result greps the captured report for one passing result
+# line: exit 0 when present, 1 when absent, and a read error (any other
+# grep status) becomes an explicit FAIL with the grep's own status
+# instead of masquerading as a missing result.
+find_passing_result() {
+    local name="$1" grep_status=0
+    grep -Fq -- "--- PASS: $name " "$report" || grep_status=$?
+    if [ "$grep_status" -le 1 ]; then
+        return "$grep_status"
+    fi
+    echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
+    exit "$grep_status"
+}
+
+# The suite passed; UNMET PREREQUISITE anywhere in the captured log
+# means a required verification skipped: exit 77, never a green run.
+# The -test.v flag above is what makes the skip messages reach $report.
+grep_status=0
+grep -q 'UNMET PREREQUISITE' "$report" || grep_status=$?
+if [ "$grep_status" -eq 0 ]; then
     echo "E2E REPORT: UNMET PREREQUISITE — at least one required verification did not run; see the skip messages above." >&2
     exit 77
-else
-    grep_status=$?
-    if [ "$grep_status" -ne 1 ]; then
-        echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
-        exit "$grep_status"
-    fi
 fi
+if [ "$grep_status" -ne 1 ]; then
+    echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
+    exit "$grep_status"
+fi
+
 if "$smoke"; then
+    # Kernel smoke is partial by design: only its two phases must have
+    # passed, and each missing phase is an explicit FAIL, never green.
     for phase in namespace_without_devices_emits_nothing first_handshake_over_real_traffic; do
-        if grep -Fq -- "--- PASS: TestE2ERealKernelHandshakeAuditing/$phase " "$report"; then
-            :
-        else
-            grep_status=$?
-            if [ "$grep_status" -ne 1 ]; then
-                echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
-                exit "$grep_status"
-            fi
+        if ! find_passing_result "TestE2ERealKernelHandshakeAuditing/$phase"; then
             echo "E2E REPORT: FAIL — kernel smoke phase $phase did not pass." >&2
             exit 1
         fi
@@ -333,17 +359,9 @@ else
     # the kernel scenario and each of its phases, plus the controlled,
     # fixture and isolation suites — is present in the captured output.
     # A missing result (a wrong filter, a misbuilt binary, a silent skip
-    # without the UNMET marker) is a FAIL, never a green run. Grep read
-    # errors keep their own status instead of masquerading as "missing".
+    # without the UNMET marker) is a FAIL, never a green run.
     for name in "${required_results[@]}"; do
-        if grep -Fq -- "--- PASS: $name " "$report"; then
-            :
-        else
-            grep_status=$?
-            if [ "$grep_status" -ne 1 ]; then
-                echo "E2E REPORT: FAIL — reading the e2e output failed (exit $grep_status)." >&2
-                exit "$grep_status"
-            fi
+        if ! find_passing_result "$name"; then
             echo "E2E REPORT: FAIL — required test result missing: $name" >&2
             exit 1
         fi

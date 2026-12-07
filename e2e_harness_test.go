@@ -890,24 +890,21 @@ func e2eDaemonBinary(t *testing.T) string {
 // failure is a FAIL, never a skip.
 func TestE2EProbeFailureClassification(t *testing.T) {
 	for _, tc := range []struct {
-		name, message string
-		wantKnown     bool
+		name      string
+		err       error
+		wantKnown bool
 	}{
-		{"permission-denied", "ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: Operation not permitted", true},
-		{"permission-denied-generic", "cannot create: Permission denied", true},
-		{"leftover-probe-interface", "ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: File exists", true},
-		{"missing-kernel-module", "ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: Operation not supported", true},
-		{"missing-device", "ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: No such device", true},
-		{"unexpected", "ip link add wge2eprobe type wireguard failed: exit status 1: cgroup controller wedged: banana", false},
-		{"nil-error", "", false},
+		{"permission-denied", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: Operation not permitted"), true},
+		{"permission-denied-generic", errors.New("cannot create: Permission denied"), true},
+		{"leftover-probe-interface", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: File exists"), true},
+		{"missing-kernel-module", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: Operation not supported"), true},
+		{"missing-device", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: RTNETLINK answers: No such device"), true},
+		{"unexpected", errors.New("ip link add wge2eprobe type wireguard failed: exit status 1: cgroup controller wedged: banana"), false},
+		{"nil-error", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var err error
-			if tc.name != "nil-error" {
-				err = errors.New(tc.message)
-			}
-			if got := e2eProbeFailureKnown(err); got != tc.wantKnown {
-				t.Fatalf("e2eProbeFailureKnown(%v) = %t, want %t", err, got, tc.wantKnown)
+			if got := e2eProbeFailureKnown(tc.err); got != tc.wantKnown {
+				t.Fatalf("e2eProbeFailureKnown(%v) = %t, want %t", tc.err, got, tc.wantKnown)
 			}
 		})
 	}

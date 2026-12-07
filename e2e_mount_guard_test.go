@@ -138,6 +138,11 @@ func e2eRunWithTimeout(t *testing.T, timeout time.Duration, cmd *exec.Cmd) (stri
 	t.Helper()
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
+	// On the kill path a grandchild that inherits the output pipe
+	// would otherwise keep cmd.Wait blocked past the invocation bound
+	// (up to the suite's 30-minute ceiling); WaitDelay bounds the
+	// post-kill pipe wait without touching the normal path.
+	cmd.WaitDelay = 10 * time.Second
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
@@ -271,7 +276,6 @@ func runMountFixtureLayout(t *testing.T, runLayout bool) {
 	guardTarget := target
 	childEnv := []string{
 		"E2E_MOUNT_FIXTURE_CHILD=1",
-		"E2E_MOUNT_FIXTURE_TARGET=" + guardTarget,
 		"E2E_MOUNT_FIXTURE_MOUNTPOINT=" + target,
 		"E2E_FIXTURE_ROOT=" + filepath.Dir(base),
 	}
@@ -287,9 +291,9 @@ func runMountFixtureLayout(t *testing.T, runLayout bool) {
 			t.Fatal(err)
 		}
 		guardTarget = filepath.Join(base, "var", "run", "wireguard")
-		childEnv[1] = "E2E_MOUNT_FIXTURE_RUN=1"
-		childEnv = append(childEnv, "E2E_MOUNT_FIXTURE_TARGET="+guardTarget)
+		childEnv = append(childEnv, "E2E_MOUNT_FIXTURE_RUN=1")
 	}
+	childEnv = append(childEnv, "E2E_MOUNT_FIXTURE_TARGET="+guardTarget)
 	listener, err := net.Listen("unix", filepath.Join(guardTarget, "host.sock"))
 	if err != nil {
 		t.Fatal(err)

@@ -71,10 +71,7 @@ func TestE2ENamespaceHelperHandoff(t *testing.T) {
 		return
 	}
 	if out, err := exec.Command("unshare", "--user", "--map-root-user", "--net", "true").CombinedOutput(); err != nil {
-		// The marker keeps the runner's classification honest: a skipped
-		// prerequisite is an UNMET run, never a silent green (the runner
-		// greps for it in the captured output).
-		t.Skipf("UNMET PREREQUISITE: unprivileged user/network namespaces unavailable: %v: %s", err, out)
+		e2eSkipUnmet(t, "unprivileged user/network namespaces unavailable: %v: %s", err, out)
 	}
 	cmd := exec.Command("unshare", "--user", "--map-root-user", "--net", "bash", "scripts/e2e/namespace-helper.sh", "/proc/thread-self/ns/net", os.Args[0], "-test.run=^TestE2ENamespaceHelperHandoff$")
 	cmd.Env = append(os.Environ(), "E2E_TEST_HELPER_HANDOFF=1")
@@ -105,7 +102,7 @@ func TestE2ENamespaceDifferentProcess(t *testing.T) {
 		return
 	}
 	if out, err := exec.Command("unshare", "--user", "--map-root-user", "--net", "true").CombinedOutput(); err != nil {
-		t.Skipf("UNMET PREREQUISITE: unprivileged user/network namespaces unavailable: %v: %s", err, out)
+		e2eSkipUnmet(t, "unprivileged user/network namespaces unavailable: %v: %s", err, out)
 	}
 	netns, err := os.Open("/proc/thread-self/ns/net")
 	if err != nil {

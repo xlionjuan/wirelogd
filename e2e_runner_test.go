@@ -257,11 +257,12 @@ func runRunnerStubEnv(t *testing.T, caseDir string, rc runnerCase) []string {
 		fmt.Sprintf("E2E_FAKE_SUITE_EXIT=%d", rc.suiteExit),
 		"E2E_FAKE_REAL_TEE="+realTee,
 	)
-	// sudoStatus 0 means passwordless sudo; anything else leaves the
-	// stub's own default (no passwordless sudo).
-	if rc.sudoStatus != 0 {
-		env = append(env, fmt.Sprintf("E2E_FAKE_SUDO_STATUS=%d", rc.sudoStatus))
-	}
+	// sudoStatus is the exit status of `sudo -n true`: 0 means
+	// passwordless sudo, any nonzero status means there is none. It is
+	// always exported — leaving it unset would map sudoStatus 0 to the
+	// stub's own default (exit 1) and invert the mapping, making
+	// passwordless sudo unreachable for every case.
+	env = append(env, fmt.Sprintf("E2E_FAKE_SUDO_STATUS=%d", rc.sudoStatus))
 	if rc.unshareProbe != "" {
 		env = append(env, "E2E_FAKE_UNSHARE_PROBE="+rc.unshareProbe)
 	}
@@ -296,18 +297,26 @@ func runRunner(t *testing.T, rc runnerCase) (string, int) {
 	cmd.Env = append(env, "TMPDIR="+tmpDir)
 
 	out, err := cmd.CombinedOutput()
-	status := 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			t.Fatalf("run the runner: %v\n%s", err, out)
-		}
-		status = exitErr.ExitCode()
-	}
+	status := e2eExitStatus(t, err, out, "run the runner")
 	if ctx.Err() != nil {
 		t.Fatalf("the runner did not finish within its classification timeout\n%s", out)
 	}
 	return string(out), status
+}
+
+// e2eExitStatus classifies the result of one runner invocation: the
+// process's own exit status when it ran and exited, and a fatal test
+// error with the captured output when the invocation failed otherwise.
+func e2eExitStatus(t *testing.T, err error, out []byte, context string) int {
+	t.Helper()
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("%s: %v\n%s", context, err, out)
+	}
+	return exitErr.ExitCode()
 }
 
 func e2eRunnerScriptPath(t *testing.T) string {
@@ -322,36 +331,41 @@ func e2eRunnerScriptPath(t *testing.T) string {
 	return abs
 }
 
-// fullSuiteOutput is the canned -test.v output of a complete passing
-// run: every required result, in order, plus the trailing ok line.
-func fullSuiteOutput() string {
+// suiteOutput renders the canned -test.v output of a complete passing
+// run — every required result, in order, plus the trailing ok line —
+// with the result named omit left out. An empty omit renders every
+// result; no required result name is empty, so "" is a safe sentinel.
+func suiteOutput(omit string) string {
 	var b strings.Builder
 	for _, name := range requiredRunnerResults {
+		if name == omit {
+			continue
+		}
 		if strings.Contains(name, "/") {
 			fmt.Fprintf(&b, "    --- PASS: %s (1.00s)\n", name)
 			continue
 		}
 		fmt.Fprintf(&b, "--- PASS: %s (600.00s)\n", name)
 	}
-	b.WriteString("ok  \tgit.sr.ht/~nka/wirelogd\t700.000s\n")
+	b.WriteString("ok  	git.sr.ht/~nka/wirelogd	700.000s\n")
 	return b.String()
+}
+
+// fullSuiteOutput is the canned -test.v output of a complete passing
+// run: every required result, in order, plus the trailing ok line.
+func fullSuiteOutput() string {
+	return suiteOutput("")
 }
 
 // outputMissing renders fullSuiteOutput without one required result.
 func outputMissing(name string) string {
-	var b strings.Builder
-	for _, have := range requiredRunnerResults {
-		if have == name {
-			continue
-		}
-		if strings.Contains(have, "/") {
-			fmt.Fprintf(&b, "    --- PASS: %s (1.00s)\n", have)
-			continue
-		}
-		fmt.Fprintf(&b, "--- PASS: %s (600.00s)\n", have)
-	}
-	b.WriteString("ok  \tgit.sr.ht/~nka/wirelogd\t700.000s\n")
-	return b.String()
+	return suiteOutput(name)
+}
+
+// controlledOnlyOutput is the canned non-verbose output of a controlled
+// suite that passed alone: the runner's fallback classification.
+func controlledOnlyOutput() string {
+	return "--- PASS: TestE2EControlledEdgeCases (0.01s)\nok  	git.sr.ht/~nka/wirelogd	0.100s\n"
 }
 
 func assertReport(t *testing.T, out string, status, wantStatus int, wantLines ...string) {
@@ -417,9 +431,12 @@ func TestE2ERunnerClassification(t *testing.T) {
 	t.Run("known permission probe failure falls through to the controlled-only fallback", func(t *testing.T) {
 		arglog := filepath.Join(t.TempDir(), "args.txt")
 		t.Setenv("E2E_FAKE_SUITE_ARGLOG", arglog)
+		// sudoStatus 1 pins "no passwordless sudo": with sudo available
+		// the runner would take the sudo path instead of the fallback.
 		out, status := runRunner(t, runnerCase{
-			canned:       "--- PASS: TestE2EControlledEdgeCases (0.01s)\nok  \tgit.sr.ht/~nka/wirelogd\t0.100s\n",
+			canned:       controlledOnlyOutput(),
 			unshareProbe: "denied",
+			sudoStatus:   1,
 		})
 		assertReport(t, out, status, 77, "E2E REPORT: UNMET PREREQUISITE")
 		data, err := os.ReadFile(arglog)
@@ -431,6 +448,30 @@ func TestE2ERunnerClassification(t *testing.T) {
 		}
 		if strings.Contains(string(data), "-test.v") {
 			t.Fatalf("the controlled-only fallback must not use verbose output, args:\n%s", data)
+		}
+	})
+
+	t.Run("passwordless sudo runs the full suite through the sudo path", func(t *testing.T) {
+		arglog := filepath.Join(t.TempDir(), "args.txt")
+		t.Setenv("E2E_FAKE_SUITE_ARGLOG", arglog)
+		// sudoStatus 0 (the zero value) now really means passwordless
+		// sudo: with the probe unavailable, the runner's sudo path is
+		// the last privilege route to a namespace and must carry the
+		// full suite invocation, -test.v included.
+		out, status := runRunner(t, runnerCase{
+			canned:       fullSuiteOutput(),
+			unshareProbe: "denied",
+			sudoStatus:   0,
+		})
+		assertReport(t, out, status, 0,
+			"E2E REPORT: PASS",
+			"==> running the e2e suite through sudo in a fresh network namespace")
+		data, err := os.ReadFile(arglog)
+		if err != nil {
+			t.Fatalf("the sudo-path suite did not run: %v", err)
+		}
+		if !strings.Contains(string(data), "-test.v") {
+			t.Fatalf("the sudo-path suite invocation lost -test.v, args:\n%s", data)
 		}
 	})
 
@@ -457,7 +498,7 @@ func TestE2ERunnerClassification(t *testing.T) {
 		arglog := filepath.Join(t.TempDir(), "args.txt")
 		t.Setenv("E2E_FAKE_SUITE_ARGLOG", arglog)
 		out, status := runRunner(t, runnerCase{
-			canned:     "--- PASS: TestE2EControlledEdgeCases (0.01s)\nok  \tgit.sr.ht/~nka/wirelogd\t0.100s\n",
+			canned:     controlledOnlyOutput(),
 			noUnshare:  true,
 			sudoStatus: 0,
 		})
@@ -472,10 +513,13 @@ func TestE2ERunnerClassification(t *testing.T) {
 	})
 
 	t.Run("fallback suite failure keeps its exit code", func(t *testing.T) {
+		// sudoStatus 1 keeps this on the fallback path: passwordless
+		// sudo would route the case through the sudo path instead.
 		out, status := runRunner(t, runnerCase{
 			canned:       "FAIL: controlled suite failed\n",
 			suiteExit:    5,
 			unshareProbe: "denied",
+			sudoStatus:   1,
 		})
 		assertReport(t, out, status, 5, "E2E REPORT: FAIL — the e2e suite exited with status 5")
 	})
@@ -508,6 +552,7 @@ func TestE2ERunnerClassification(t *testing.T) {
 		out, status := runRunner(t, runnerCase{
 			canned:       "--- PASS: TestE2EControlledEdgeCases (0.01s)\n",
 			unshareProbe: "denied",
+			sudoStatus:   1,
 			smoke:        true,
 		})
 		assertReport(t, out, status, 77, "E2E REPORT: UNMET PREREQUISITE")
@@ -561,14 +606,7 @@ exec bash "$@"
 		if ctx.Err() != nil {
 			t.Fatalf("the runner did not finish inside the noexec-TMPDIR namespace\n%s", out)
 		}
-		status := 0
-		if err != nil {
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) {
-				t.Fatalf("run the runner under a noexec TMPDIR: %v\n%s", err, out)
-			}
-			status = exitErr.ExitCode()
-		}
+		status := e2eExitStatus(t, err, out, "run the runner under a noexec TMPDIR")
 		assertReport(t, string(out), status, 0, "E2E REPORT: PASS")
 	})
 }

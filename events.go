@@ -98,9 +98,8 @@ type observationInterruptedRecord struct {
 	Event         string    `json:"event"`
 	ObservedAt    time.Time `json:"observed_at"`
 	// Error is a fixed failure classification, never the error text:
-	// a wgctrl error chain can quote a raw control response verbatim,
-	// and those are excluded from every output. The record says
-	// query_failed instead.
+	// wgctrl can quote a raw control response verbatim, so no output
+	// may carry one (docs/audit-events.md, "Field policy").
 	Error string `json:"error"`
 }
 
@@ -142,8 +141,7 @@ func newPeerHandshakeAnomalyRecord(d handshakeDiagnostic) peerHandshakeAnomalyRe
 
 // newObservationInterruptedRecord stamps the moment the failure was
 // observed. The record never takes the query's error: it classifies
-// the failure instead — a wgctrl error chain can quote a raw control
-// response verbatim, and those are excluded from every output.
+// the failure instead (docs/audit-events.md, "Field policy").
 func newObservationInterruptedRecord(at time.Time) observationInterruptedRecord {
 	return observationInterruptedRecord{
 		SchemaVersion: eventSchemaVersion,

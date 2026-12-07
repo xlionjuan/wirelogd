@@ -362,7 +362,6 @@ func TestObservationRecords(t *testing.T) {
 		t.Parallel()
 		taipei := time.FixedZone("UTC+8", 8*60*60)
 		at := time.Date(2025, 1, 1, 8, 2, 0, 0, taipei)
-		queryErr := errors.New("query WireGuard devices: permission denied")
 
 		var buf bytes.Buffer
 		audit := newEventWriter(&buf)
@@ -377,12 +376,8 @@ func TestObservationRecords(t *testing.T) {
 		assertStringField(t, record, "observed_at", "2025-01-01T00:02:00Z")
 		assertUTCTimestamp(t, record, "observed_at", at)
 		// The error field is a fixed classification, never the query
-		// error's text; the dedicated leak test below covers the raw
-		// control response case.
+		// error's text.
 		assertStringField(t, record, "error", "query_failed")
-		if strings.Contains(buf.String(), queryErr.Error()) {
-			t.Errorf("interruption record carries the query error text: %s", buf.String())
-		}
 
 		// Daemon-level records carry no peer fields, so they cannot be
 		// mistaken for handshake events or anomalies.
@@ -410,36 +405,6 @@ func TestObservationRecords(t *testing.T) {
 		assertStringField(t, record, "observed_at", "2025-01-01T00:03:00Z")
 		assertUTCTimestamp(t, record, "observed_at", at)
 	})
-}
-
-// TestObservationInterruptedErrorExcludesQueryErrorText pins the audit
-// stream's error safety at the common boundary. wgctrl's userspace
-// parser wraps a malformed control response verbatim (invalid
-// key=value pair: %q), so the query error's text can carry a raw
-// control line. The audit record classifies the failure instead of
-// quoting it — raw control responses are excluded from every output
-// (#23).
-func TestObservationInterruptedErrorExcludesQueryErrorText(t *testing.T) {
-	t.Parallel()
-
-	const synthetic = "SYNTHETIC_CONTROL_LINE"
-
-	var buf bytes.Buffer
-	audit := newEventWriter(&buf)
-	at := time.Date(2025, 1, 1, 0, 2, 0, 0, time.UTC)
-	if err := audit.writeObservationInterrupted(at); err != nil {
-		t.Fatalf("write observation interrupted: %v", err)
-	}
-
-	out := buf.String()
-	if strings.Contains(out, synthetic) {
-		t.Errorf("audit stream carries the raw control response: %s", out)
-	}
-	if strings.Contains(out, "invalid key=value pair") {
-		t.Errorf("audit stream carries the query error wrapper text: %s", out)
-	}
-	record := decodeAuditLine(t, strings.TrimSpace(out))
-	assertStringField(t, record, "error", "query_failed")
 }
 
 func TestEventWriterLines(t *testing.T) {
@@ -906,7 +871,13 @@ func TestQueryFailureSamplesObservedAtBeforeGeneralLog(t *testing.T) {
 func TestStopSignalsExcludeSIGPIPE(t *testing.T) {
 	// No t.Parallel(): signal handling is process-global state.
 	c := notifyStopSignals()
-	t.Cleanup(func() { signal.Stop(c) })
+	t.Cleanup(func() {
+		signal.Stop(c)
+		// notifyStopSignals ignores SIGPIPE process-globally; undo
+		// that disposition as well, so -shuffle=on cannot leak it
+		// into the tests that run after this one.
+		signal.Reset(syscall.SIGPIPE)
+	})
 
 	if err := syscall.Kill(syscall.Getpid(), syscall.SIGPIPE); err != nil {
 		t.Fatalf("send SIGPIPE: %v", err)

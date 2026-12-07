@@ -235,10 +235,9 @@ func notifyStopSignals() chan os.Signal {
 // The failed query is reported as such and never feeds the state
 // model an empty snapshot masquerading as a valid one: peer state is
 // retained, the tracker notes the observation gap, and retry handling
-// is #24. The failure is classified, never serialized: a wgctrl
-// error chain can quote a raw control response verbatim, and
-// deployments forward and index the general log too, so no output
-// may carry the error text.
+// is #24. The failure is classified, never serialized: wgctrl can
+// quote a raw control response verbatim, so no output may carry the
+// error text (docs/audit-events.md, "Field policy").
 func reportQueryFailure(handshakes *handshakeTracker, audit *eventWriter) {
 	observedAt := time.Now()
 	slog.Error("WireGuard query failed", slog.String("error", auditErrorQueryFailed))

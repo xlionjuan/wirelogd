@@ -61,13 +61,19 @@ trap 'rm -rf -- "$work"' EXIT
 one_artifact() {
   local pattern=$1
   local -a matches
-  # Glob only the filename pattern so the directory is matched literally.
-  shopt -s nullglob
-  # shellcheck disable=SC2206
-  matches=("$dist"/$pattern)
-  shopt -u nullglob
-  [[ ${#matches[@]} -eq 1 && -f ${matches[0]} ]] || fail "expected exactly one artifact matching $pattern"
-  artifact=${matches[0]}
+  # Isolate glob settings and return the path without losing any characters.
+  IFS= read -r -d '' artifact < <(
+    set +f
+    unset GLOBIGNORE || exit 1
+    shopt -u dotglob failglob nocaseglob
+    shopt -s nullglob
+    IFS=
+    # Glob only the filename pattern so the directory is matched literally.
+    # shellcheck disable=SC2206
+    matches=("$dist"/$pattern)
+    [[ ${#matches[@]} -eq 1 && -f ${matches[0]} ]] || exit 1
+    printf '%s\0' "${matches[0]}"
+  ) || fail "expected exactly one artifact matching $pattern"
 }
 check_checksum_manifest() {
   local manifest=$1 version=$2
@@ -98,7 +104,7 @@ check_sum() {
   [[ ${actual%% *} == "${expected,,}" ]] || fail "checksum mismatch: $name"
 }
 check_deb_depends() {
-  local package=$1 raw dep found_passwd=0 found_helpers=0
+  local package=$1 arch=$2 raw dep found_passwd=0 found_helpers=0
   local -a tokens
   raw=$(dpkg-deb -f "$package" Depends) || fail 'cannot query Debian dependencies'
   IFS=',' read -r -a tokens <<< "${raw//$'\n'/ }"
@@ -109,8 +115,8 @@ check_deb_depends() {
     dep="${dep#"${dep%%[![:space:]]*}"}"
     dep="${dep%"${dep##*[![:space:]]}"}"
     case $dep in
-      passwd) found_passwd=1 ;;
-      init-system-helpers) found_helpers=1 ;;
+      passwd|"passwd:$arch") found_passwd=1 ;;
+      init-system-helpers|"init-system-helpers:$arch") found_helpers=1 ;;
     esac
   done
   [[ $found_passwd == 1 && $found_helpers == 1 ]] \
@@ -217,7 +223,7 @@ for arch in amd64 arm64; do
   check_field 'XLion <xlion@xlion.tw>' dpkg-deb -f "$deb" Maintainer
   check_field 'https://github.com/xlionjuan/wirelogd' dpkg-deb -f "$deb" Homepage
   check_field 'Wirelogd is a logging daemon for WireGuard.' dpkg-deb -f "$deb" Description
-  check_deb_depends "$deb"
+  check_deb_depends "$deb" "$arch"
   deb_files=$(dpkg-deb --fsys-tarfile "$deb" | tar -tf -) || fail 'cannot list Debian package files'
   check_package_paths "$deb_files" '^/usr/local(/|$)' "package contains /usr/local: $deb"
   check_package_paths "$deb_files" '^/etc/wirelogd/(config\.json|wirelogd\.json)(/|$)' 'unexpected Debian live or legacy config payload'

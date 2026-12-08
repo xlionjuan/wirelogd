@@ -122,6 +122,9 @@ for invalid_line in "$h  $archive_name  extra-field" "$h $archive_name" "$h   $a
   manifest_with 0 "$invalid_line"
   expect_bad check_checksum_manifest "$checksums" "$fixture_version"
 done
+# Replace a hex digit without changing the hash length or the manifest layout.
+manifest_with 0 "g${h:1}  $archive_name"
+expect_bad check_checksum_manifest "$checksums" "$fixture_version"
 printf '%s\n' "${lines[@]:1}" > "$checksums"
 expect_bad check_checksum_manifest "$checksums" "$fixture_version"
 printf '%s\n' "${lines[@]}" '' > "$checksums"
@@ -140,6 +143,17 @@ expect_bad one_artifact "$pattern"
 artifact=''
 one_artifact "$pattern"
 [[ $artifact == "$dist/$archive_name" ]] || fail 'wrong artifact path'
+(
+  set +e
+  GLOBIGNORE=unrelated
+  shopt -s nullglob failglob nocaseglob
+  caller_flags=$- caller_shopt=$BASHOPTS
+  one_artifact "$pattern"
+  [[ $- == "$caller_flags" && $BASHOPTS == "$caller_shopt" && ${GLOBIGNORE-} == unrelated ]] \
+      || fail 'artifact lookup changed caller glob or shell options'
+)
+manifest_with 0 "${h^^}  $archive_name"
+expect_ok check_sum "$artifact"
 printf '%s\n' "${lines[@]}" > "$checksums"
 expect_ok check_sum "$artifact"
 printf '%s\n' 'changed artifact' > "$artifact"
@@ -159,19 +173,24 @@ dpkg-deb() {
 }
 depends_status=0
 for depends_fixture in 'passwd, init-system-helpers' \
+  'passwd:amd64, init-system-helpers' \
+  'passwd, init-system-helpers:amd64 (>= 1.07~)' \
   'passwd (>= 1:4.13), init-system-helpers (>= 1.07~)' \
   $' libc6 | libc, init-system-helpers,\n passwd '; do
-  expect_ok check_deb_depends fixture.deb
+  expect_ok check_deb_depends fixture.deb amd64
 done
+depends_fixture='passwd:arm64, init-system-helpers:arm64'
+expect_ok check_deb_depends fixture.deb arm64
 for depends_fixture in '' 'base-passwd, other-init-system-helpers' \
   'passwd | adduser, init-system-helpers' 'adduser | passwd, init-system-helpers' \
   'passwd, init-system-helpers | systemd-sysv' 'passwd' 'init-system-helpers' \
+  'passwd:arm64, init-system-helpers' 'passwd, init-system-helpers:arm64' \
   'other-passwd, init-system-helpers' 'passwd, other-init-system-helpers'; do
-  expect_bad check_deb_depends fixture.deb
+  expect_bad check_deb_depends fixture.deb amd64
 done
 depends_fixture='passwd, init-system-helpers'
 depends_status=2
-expect_bad check_deb_depends fixture.deb
+expect_bad check_deb_depends fixture.deb amd64
 
 # Ensure expected stdout does not mask failed queries and grep errors.
 dpkg-deb() { printf '%s\n' wirelogd; return 2; }

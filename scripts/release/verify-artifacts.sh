@@ -57,27 +57,65 @@ umask 077
 work=$(mktemp -d "${TMPDIR:-/tmp}/wirelogd-release.XXXXXXXXXX") || fail 'cannot create temporary directory'
 trap 'rm -rf -- "$work"' EXIT
 
+# BEGIN metadata checks
 one_artifact() {
   local pattern=$1
   local -a matches
-  mapfile -t matches < <(compgen -G "$dist/$pattern")
+  # Glob only the filename pattern so the directory is matched literally.
+  shopt -s nullglob
+  # shellcheck disable=SC2206
+  matches=("$dist"/$pattern)
+  shopt -u nullglob
   [[ ${#matches[@]} -eq 1 && -f ${matches[0]} ]] || fail "expected exactly one artifact matching $pattern"
   artifact=${matches[0]}
+}
+check_checksum_manifest() {
+  local manifest=$1 version=$2
+  awk -v version="$version" '
+    BEGIN {
+      split("amd64 arm64", arches)
+      split("tar.gz deb rpm", extensions)
+      for (arch in arches)
+        for (ext in extensions)
+          expected["wirelogd_" version "_linux_" arches[arch] "." extensions[ext]] = 1
+    }
+    {
+      hash = substr($0, 1, 64)
+      name = substr($0, 67)
+      if (length(hash) != 64 || hash ~ /[^[:xdigit:]]/ || substr($0, 65, 2) != "  " || !(name in expected))
+        exit 1
+      delete expected[name]
+    }
+    END { for (name in expected) exit 1 }
+  ' "$manifest" || fail 'invalid checksums.txt: expected one SHA-256 entry with two spaces per release artifact'
 }
 check_sum() {
   local path=$1 name actual expected
   name=$(basename -- "$path")
-  expected=$(awk -v name="$name" '$2 == name || $2 == "*" name {print $1}' "$checksums")
+  expected=$(awk -v name="$name" '$2 == name {print $1}' "$checksums")
   [[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || fail "missing, duplicate or invalid checksum for $name"
-  actual=$(sha256sum -- "$path")
+  actual=$(sha256sum < "$path") || fail "cannot hash $name"
   [[ ${actual%% *} == "${expected,,}" ]] || fail "checksum mismatch: $name"
 }
-check_machine() {
-  local binary=$1 machine=$2
-  readelf -h "$binary" | grep -E "Machine:[[:space:]]*${machine}[[:space:]]*$" >/dev/null || fail "wrong ELF architecture: $binary"
+check_deb_depends() {
+  local package=$1 raw dep found_passwd=0 found_helpers=0
+  local -a tokens
+  raw=$(dpkg-deb -f "$package" Depends) || fail 'cannot query Debian dependencies'
+  IFS=',' read -r -a tokens <<< "${raw//$'\n'/ }"
+  for dep in "${tokens[@]}"; do
+    # An alternative group can be satisfied without any particular member.
+    if [[ $dep == *\|* ]]; then continue; fi
+    dep=${dep%%(*}
+    dep="${dep#"${dep%%[![:space:]]*}"}"
+    dep="${dep%"${dep##*[![:space:]]}"}"
+    case $dep in
+      passwd) found_passwd=1 ;;
+      init-system-helpers) found_helpers=1 ;;
+    esac
+  done
+  [[ $found_passwd == 1 && $found_helpers == 1 ]] \
+      || fail "Debian dependencies must require passwd and init-system-helpers standalone (got: '$raw')"
 }
-check_file() { cmp -s -- "$1" "$2" || fail "content differs: $1 versus $2"; }
-# BEGIN metadata checks
 check_field() {
   local actual expected=$1
   shift
@@ -129,11 +167,18 @@ check_deb_file_metadata() {
     || fail "wrong Debian owner, group or mode: $path"
 }
 # END metadata checks
+check_machine() {
+  local binary=$1 machine=$2
+  readelf -h "$binary" | grep -E "Machine:[[:space:]]*${machine}[[:space:]]*$" >/dev/null || fail "wrong ELF architecture: $binary"
+}
+check_file() { cmp -s -- "$1" "$2" || fail "content differs: $1 versus $2"; }
 check_executable_mode() {
   local entry=$1 label=$2
   [[ $entry != *$'\n'* && $entry =~ ^-..x..x..x([[:space:]]|$) ]] \
       || fail "binary is not executable by owner, group and others: $label"
 }
+
+check_checksum_manifest "$checksums" "$version"
 
 for arch in amd64 arm64; do
   case $arch in
@@ -172,9 +217,7 @@ for arch in amd64 arm64; do
   check_field 'XLion <xlion@xlion.tw>' dpkg-deb -f "$deb" Maintainer
   check_field 'https://github.com/xlionjuan/wirelogd' dpkg-deb -f "$deb" Homepage
   check_field 'Wirelogd is a logging daemon for WireGuard.' dpkg-deb -f "$deb" Description
-  deb_depends=$(dpkg-deb -f "$deb" Depends) || fail 'cannot query Debian dependencies'
-  [[ $deb_depends == *passwd* ]] || fail 'Debian dependency passwd missing'
-  [[ $deb_depends == *init-system-helpers* ]] || fail 'Debian dependency init-system-helpers missing'
+  check_deb_depends "$deb"
   deb_files=$(dpkg-deb --fsys-tarfile "$deb" | tar -tf -) || fail 'cannot list Debian package files'
   check_package_paths "$deb_files" '^/usr/local(/|$)' "package contains /usr/local: $deb"
   check_package_paths "$deb_files" '^/etc/wirelogd/(config\.json|wirelogd\.json)(/|$)' 'unexpected Debian live or legacy config payload'

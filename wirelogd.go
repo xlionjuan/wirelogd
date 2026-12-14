@@ -1,16 +1,17 @@
 // Wirelogd is a logging daemon for WireGuard.
 //
 // Since WireGuard itself does not log the state of its peers (and since it is
-// UDP based so, there no concept of "connection state"), Wirelogd relies on
-// the latest handshake to audit peer activity. While there is traffic the
-// handshake should be renewed every 2 minutes, so routine rekeys are
-// suppressed: only the first observation of a valid handshake and a
-// handshake that follows a gap longer than the configured suppression
-// threshold (default 300 seconds) are reported as events.
+// UDP based so there is no concept of "connection state"), Wirelogd relies on
+// the latest handshake to determine if a peer is active or inactive. While
+// there is traffic the handshake is renewed roughly every 2 minutes. Based on
+// this behavior, if no new handshake occurs within the configured timeout
+// (default 300 seconds), Wirelogd marks the peer inactive.
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -30,178 +31,361 @@ type wirelogdConfig struct {
 	Timeout        int64  `json:"timeout"`
 }
 
-var configFile string
-var config wirelogdConfig
-var configFromArgs wirelogdConfig
-var version string
-var showVersion bool
+const (
+	// minRefreshSeconds avoids busy-spinning the polling loop.
+	minRefreshSeconds = 1
+
+	// maxDurationSeconds prevents int64 overflow when converting seconds to time.Duration.
+	maxDurationSeconds = int64(^uint64(0)>>1) / int64(time.Second)
+
+	netlinkDebugEnv = "NLDEBUG"
+)
+
+var (
+	configFile     string
+	configFromArgs wirelogdConfig
+	version        string
+	showVersion    bool
+)
 
 func init() {
-	// Set default values
-	config = wirelogdConfig{
+	// Define flags; parsed in main so test binaries sharing package main can
+	// register test flags first. Zero defaults for refresh/timeout keep omitted
+	// flags from overriding config-file values.
+	flag.StringVar(&configFile, "config", "", "path to JSON configuration file")
+	flag.StringVar(&configFromArgs.LogDestination, "log-destination", "stdout", "logging destination, could be \"stdout\", \"syslog\" or a file path")
+	flag.StringVar(&configFromArgs.LogFormat, "log-format", "json", "logging format, could be \"json\" or \"text\"")
+	flag.BoolVar(&configFromArgs.Debug, "debug", false, "enable debug logging")
+	flag.IntVar(&configFromArgs.Refresh, "refresh", 0, "refresh interval in seconds (default 5)")
+	flag.Int64Var(&configFromArgs.Timeout, "timeout", 0, "wireguard handshake timeout in seconds (default 300)")
+	flag.BoolVar(&showVersion, "version", false, "show version")
+}
+
+type daemonDeps struct {
+	env     func(string) string
+	query   func() (peerSnapshot, error)
+	openLog logOpener
+	out     io.Writer
+	errOut  io.Writer
+}
+
+func main() {
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	err := runMain(ctx, showVersion, configFile, configFromArgs, isFlagPassed, daemonDeps{
+		env:     os.Getenv,
+		query:   queryPeerSnapshot,
+		openLog: openLogger,
+		out:     os.Stdout,
+		errOut:  os.Stderr,
+	})
+	if err != nil {
+		fatalStartup(err)
+	}
+}
+
+func printVersion(w io.Writer) {
+	_, _ = fmt.Fprintf(w, "wirelogd version %s\n", version)
+}
+
+func resolveConfig(configPath string, flagCfg wirelogdConfig, passed func(string) bool) (wirelogdConfig, error) {
+	cfg := defaultConfig()
+	if configPath != "" {
+		fileCfg, err := loadConfigFile(configPath)
+		if err != nil {
+			return wirelogdConfig{}, err
+		}
+		cfg = fileCfg
+	}
+	return applyFlagOverrides(cfg, flagCfg, passed), nil
+}
+
+func runMain(
+	ctx context.Context,
+	versionOnly bool,
+	configPath string,
+	flagCfg wirelogdConfig,
+	passed func(string) bool,
+	deps daemonDeps,
+) error {
+	if versionOnly {
+		printVersion(deps.out)
+		return nil
+	}
+
+	cfg, err := resolveConfig(configPath, flagCfg, passed)
+	if err != nil {
+		return err
+	}
+	return runDaemon(ctx, cfg, deps.env, deps.query, deps.openLog, deps.errOut)
+}
+
+func fatalStartup(err error) {
+	_, _ = fmt.Fprintf(os.Stderr, "wirelogd: %v\n", err)
+	os.Exit(1)
+}
+
+func defaultConfig() wirelogdConfig {
+	return wirelogdConfig{
 		Debug:          false,
 		LogDestination: "stdout",
 		LogFormat:      "json",
 		Refresh:        5,
 		Timeout:        300,
 	}
-
-	// Define flags; they are parsed in main so that a test binary, which
-	// shares this package, can register its own flags first.
-	flag.StringVar(&configFile, "config", "", "path to JSON configuration file")
-	flag.StringVar(&configFromArgs.LogDestination, "log-destination", "stdout", "logging destination, could be \"stdout\", \"syslog\" or a file path")
-	flag.StringVar(&configFromArgs.LogFormat, "log-format", "json", "logging format, could be \"json\" or \"text\"")
-	flag.BoolVar(&configFromArgs.Debug, "debug", false, "enable debug logging")
-	flag.IntVar(&configFromArgs.Refresh, "refresh", 0, "refresh interval in seconds")
-	flag.Int64Var(&configFromArgs.Timeout, "timeout", 0, "handshake suppression threshold in seconds")
-	flag.BoolVar(&showVersion, "version", false, "show version")
 }
 
-func main() {
-	// Parse the flags defined in init
-	flag.Parse()
+func loadConfigFile(path string) (wirelogdConfig, error) {
+	cfg := defaultConfig()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, fmt.Errorf("cannot read configuration file: %w", err)
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("cannot parse configuration file: %w", err)
+	}
+	return cfg, nil
+}
 
-	// Read config file
-	if configFile != "" {
-		if data, errRead := os.ReadFile(configFile); errRead == nil {
-			if errParse := json.Unmarshal(data, &config); errParse != nil {
-				panic(fmt.Sprintf("cannot parse configuration file: %s", errParse.Error()))
-			}
-		} else {
-			panic(fmt.Sprintf("cannot read configuration file: %s", errRead.Error()))
-		}
+func applyFlagOverrides(cfg, flags wirelogdConfig, passed func(string) bool) wirelogdConfig {
+	if passed("debug") {
+		cfg.Debug = flags.Debug
+	}
+	if passed("log-destination") {
+		cfg.LogDestination = flags.LogDestination
+	}
+	if passed("log-format") {
+		cfg.LogFormat = flags.LogFormat
+	}
+	if passed("refresh") {
+		cfg.Refresh = flags.Refresh
+	}
+	if passed("timeout") {
+		cfg.Timeout = flags.Timeout
+	}
+	return cfg
+}
+
+func configDurations(cfg wirelogdConfig) (refresh, timeout time.Duration, err error) {
+	if int64(cfg.Refresh) < minRefreshSeconds || int64(cfg.Refresh) > maxDurationSeconds {
+		return 0, 0, fmt.Errorf("refresh interval %d seconds is out of range (minimum %d, maximum %d)",
+			cfg.Refresh, minRefreshSeconds, maxDurationSeconds)
+	}
+	if cfg.Timeout < 0 || cfg.Timeout > maxDurationSeconds {
+		return 0, 0, fmt.Errorf("handshake timeout %d seconds is out of range (minimum 0, maximum %d)",
+			cfg.Timeout, maxDurationSeconds)
+	}
+	return time.Duration(cfg.Refresh) * time.Second, time.Duration(cfg.Timeout) * time.Second, nil
+}
+
+// refuseNetlinkDebug fails closed when mdlayher/netlink's NLDEBUG environment
+// variable is set, because it logs raw Netlink responses (including WireGuard
+// private and preshared keys) directly to stderr before snapshot projection.
+func refuseNetlinkDebug(env func(string) string) error {
+	if env(netlinkDebugEnv) != "" {
+		return fmt.Errorf("refusing to start with %s set: raw Netlink debug logs can expose WireGuard key material", netlinkDebugEnv)
+	}
+	return nil
+}
+
+type logOpener func(cfg wirelogdConfig) (*slog.Logger, io.Closer, error)
+
+func openLogger(cfg wirelogdConfig) (*slog.Logger, io.Closer, error) {
+	if cfg.LogFormat != "json" && cfg.LogFormat != "text" {
+		return nil, nil, fmt.Errorf("unsupported log format %q", cfg.LogFormat)
+	}
+	if cfg.LogDestination == "" {
+		return nil, nil, errors.New("log destination must not be empty")
 	}
 
-	// Apply config from flags
-	if isFlagPassed("debug") {
-		config.Debug = configFromArgs.Debug
-	}
-	if isFlagPassed("log-destination") {
-		config.LogDestination = configFromArgs.LogDestination
-	}
-	if isFlagPassed("log-format") {
-		config.LogFormat = configFromArgs.LogFormat
-	}
-	if isFlagPassed("refresh") {
-		config.Refresh = configFromArgs.Refresh
-	}
-	if isFlagPassed("timeout") {
-		config.Timeout = configFromArgs.Timeout
-	}
-
-	// Configure logging level
-	logHandlerOptions := &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	}
-	if config.Debug {
-		logHandlerOptions.Level = slog.LevelDebug
-	}
-	// Configure logging destination
-	var logWriter io.Writer
-	switch config.LogDestination {
+	var (
+		logWriter io.Writer
+		logClose  io.Closer
+	)
+	switch cfg.LogDestination {
 	case "stdout":
 		logWriter = os.Stdout
 	case "syslog":
 		syslogPriority := syslog.LOG_INFO
-		if config.Debug {
+		if cfg.Debug {
 			syslogPriority = syslog.LOG_DEBUG
 		}
-		if syslogWriter, syslogErr := syslog.New(syslogPriority, "wirelogd"); syslogErr == nil {
-			logWriter = syslogWriter
-		} else {
-			panic(syslogErr.Error())
-		}
-	default:
-		if logFile, logFileErr := os.OpenFile(config.LogDestination, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); logFileErr == nil {
-			logWriter = logFile
-		} else {
-			panic(logFileErr.Error())
-		}
-	}
-	// Configure logging format
-	var logHandler slog.Handler
-	switch config.LogFormat {
-	case "json":
-		logHandler = slog.NewJSONHandler(logWriter, logHandlerOptions)
-	case "text":
-		logHandler = slog.NewTextHandler(logWriter, logHandlerOptions)
-	default:
-		panic("unsupported log format")
-	}
-	// Configure logger
-	logger := slog.New(logHandler)
-	slog.SetDefault(logger)
-
-	configJSON, _ := json.Marshal(config)
-	slog.Debug("", slog.String("config", string(configJSON)))
-
-	if showVersion {
-		fmt.Printf("wirelogd version %s\n", version)
-		os.Exit(0)
-	}
-
-	slog.Info("start wirelogd")
-
-	// catch sigterm signal
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-c
-		slog.Info("stop wirelogd")
-		os.Exit(0)
-	}()
-
-	// init handshake state; the suppression threshold is the configured
-	// handshake timeout in seconds. Reject values whose nanosecond
-	// conversion would overflow int64 in either direction and silently
-	// flip the threshold.
-	const maxTimeoutSeconds = int64(^uint64(0)>>1) / int64(time.Second)
-	if config.Timeout > maxTimeoutSeconds || config.Timeout < -maxTimeoutSeconds {
-		slog.Error("handshake suppression threshold out of range",
-			slog.Int64("timeout_seconds", config.Timeout),
-			slog.Int64("max_seconds", maxTimeoutSeconds))
-		os.Exit(1)
-	}
-	handshakes := newHandshakeTracker(time.Duration(config.Timeout) * time.Second)
-
-	for {
-		snapshot, err := queryPeerSnapshot()
+		w, err := syslog.New(syslogPriority, "wirelogd")
 		if err != nil {
-			// A failed query is reported as such and never feeds the
-			// state model an empty snapshot masquerading as a valid
-			// one. Peer state is retained and the observation gap is
-			// recorded; retry handling is #24.
-			slog.Error("WireGuard query failed", slog.Any("error", err))
-			handshakes.noteQueryFailure()
-		} else {
-			peersJSON, _ := json.Marshal(snapshot.Peers)
-			slog.Debug("", slog.String("peers", string(peersJSON)))
-
-			events, diagnostics := handshakes.processSnapshot(snapshot)
-			for _, diagnostic := range diagnostics {
-				slog.Warn("",
-					slog.String("interface", diagnostic.Interface),
-					slog.String("public_key", diagnostic.PublicKey),
-					slog.String("diagnostic", string(diagnostic.Kind)),
-					slog.Time("handshake", diagnostic.Handshake),
-					slog.Time("baseline", diagnostic.Baseline),
-					slog.Time("observed_at", diagnostic.ObservedAt),
-				)
-			}
-			for _, event := range events {
-				slog.Info("",
-					slog.String("interface", event.Interface),
-					slog.String("public_key", event.PublicKey),
-					slog.String("endpoint", event.Endpoint),
-					slog.String("reason", string(event.Reason)),
-					slog.Time("handshake_at", event.HandshakeAt),
-					slog.Time("observed_at", event.ObservedAt),
-					slog.Bool("after_observation_gap", event.AfterObservationGap),
-				)
-			}
+			return nil, nil, fmt.Errorf("open syslog: %w", err)
 		}
+		logWriter = w
+		logClose = w
+	default:
+		f, err := os.OpenFile(cfg.LogDestination, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open log file %q: %w", cfg.LogDestination, err)
+		}
+		logWriter = f
+		logClose = f
+	}
 
-		// wait
-		time.Sleep(time.Duration(config.Refresh) * time.Second)
+	logger, err := buildLogger(cfg, logWriter)
+	if err != nil {
+		if logClose != nil {
+			_ = logClose.Close()
+		}
+		return nil, nil, err
+	}
+	return logger, logClose, nil
+}
+
+func buildLogger(cfg wirelogdConfig, w io.Writer) (*slog.Logger, error) {
+	level := slog.LevelInfo
+	if cfg.Debug {
+		level = slog.LevelDebug
+	}
+
+	opts := &slog.HandlerOptions{
+		Level: level,
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey && a.Value.Kind() == slog.KindTime {
+				a.Value = slog.StringValue(a.Value.Time().UTC().Format(time.RFC3339))
+			}
+			return a
+		},
+	}
+
+	var handler slog.Handler
+	switch cfg.LogFormat {
+	case "json":
+		handler = slog.NewJSONHandler(w, opts)
+	case "text":
+		handler = slog.NewTextHandler(w, opts)
+	default:
+		return nil, fmt.Errorf("unsupported log format %q", cfg.LogFormat)
+	}
+	return slog.New(handler), nil
+}
+
+func logPeerEvent(logger *slog.Logger, ev peerEvent) {
+	msg := "peer active"
+	if ev.State == stateInactive {
+		msg = "peer inactive"
+	}
+
+	attrs := make([]slog.Attr, 0, 7)
+	attrs = append(attrs, slog.String("state", ev.State))
+	if ev.Reason != "" {
+		attrs = append(attrs, slog.String("reason", ev.Reason))
+	}
+	attrs = append(attrs,
+		slog.String("interface", ev.Interface),
+		slog.String("public_key", ev.PublicKey),
+	)
+	if ev.Endpoint != "" {
+		attrs = append(attrs, slog.String("endpoint", ev.Endpoint))
+	}
+	if len(ev.AllowedIPs) > 0 {
+		attrs = append(attrs, slog.Any("allowed_ips", ev.AllowedIPs))
+	}
+	if !ev.LastHandshake.IsZero() {
+		attrs = append(attrs, slog.String("last_handshake", ev.LastHandshake.UTC().Format(time.RFC3339)))
+	}
+
+	logger.LogAttrs(context.Background(), slog.LevelInfo, msg, attrs...)
+}
+
+func runDaemon(
+	ctx context.Context,
+	cfg wirelogdConfig,
+	env func(string) string,
+	query func() (peerSnapshot, error),
+	openLog logOpener,
+	errOut io.Writer,
+) error {
+	refresh, timeout, err := configDurations(cfg)
+	if err != nil {
+		return err
+	}
+	if err := refuseNetlinkDebug(env); err != nil {
+		return err
+	}
+
+	logger, logClose, err := openLog(cfg)
+	if err != nil {
+		return err
+	}
+
+	if logger.Enabled(context.Background(), slog.LevelDebug) {
+		logger.Debug("wirelogd configuration", slog.Any("config", cfg))
+	}
+	logger.Info("start wirelogd")
+
+	loop := &pollLoop{
+		query:   query,
+		tracker: newActivityTracker(timeout),
+		logger:  logger,
+		refresh: refresh,
+	}
+	loop.run(ctx)
+
+	logger.Info("stop wirelogd")
+	if logClose != nil {
+		if err := logClose.Close(); err != nil {
+			_, _ = fmt.Fprintf(errOut, "wirelogd: close log destination: %v\n", err)
+		}
+	}
+	return nil
+}
+
+type pollLoop struct {
+	query     func() (peerSnapshot, error)
+	tracker   *activityTracker
+	logger    *slog.Logger
+	refresh   time.Duration
+	inFailure bool
+}
+
+// run executes non-overlapping polls separated by refresh until ctx is cancelled.
+// Note: wgctrl-go's Devices() does not accept a context, so an in-flight kernel
+// query completes before run exits.
+func (p *pollLoop) run(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		p.pollOnce()
+		if p.waitForRefresh(ctx) {
+			return
+		}
+	}
+}
+
+func (p *pollLoop) pollOnce() {
+	snapshot, err := p.query()
+	if err != nil {
+		p.inFailure = true
+		p.logger.Error("wireguard query failed", slog.Any("error", err))
+		return
+	}
+	if p.inFailure {
+		p.inFailure = false
+		p.logger.Info("wireguard query recovered")
+	}
+	if p.logger.Enabled(context.Background(), slog.LevelDebug) {
+		p.logger.Debug("wireguard snapshot", slog.Any("peers", snapshot.Peers))
+	}
+	for _, ev := range p.tracker.processSnapshot(snapshot) {
+		logPeerEvent(p.logger, ev)
+	}
+}
+
+func (p *pollLoop) waitForRefresh(ctx context.Context) bool {
+	timer := time.NewTimer(p.refresh)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return true
+	case <-timer.C:
+		return false
 	}
 }

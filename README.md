@@ -1,67 +1,104 @@
 # Wirelogd
 
-Wirelogd is a logging daemon for WireGuard. Since WireGuard itself does not log
-the state of its peers (and since it is UDP based so there is no concept of
-"connection state"), Wirelogd relies on the latest handshake to determine if a
-peer is active or inactive. While there is trafic the handshake should be
-renewed every 2 minutes. If there is no trafic handshake is not renewed. Based
-on this behavior we assume that if there is no new handshake after a while
-(default Wirelogd timeout value is 5 minutes), the client is probably inactive.
+Wirelogd is a lightweight Linux kernel WireGuard peer connection logger. Because
+WireGuard is stateless over UDP and does not log peer session transitions,
+wirelogd polls Linux kernel WireGuard interfaces in the current network
+namespace via `LastHandshakeTime`, tracks `active` and `inactive` state
+transitions, and emits flat structured JSON lines to `stdout` for `journald` (or
+`syslog`, file, or `text` output via configuration or CLI flags).
 
-Output in journalctl will look like this:
+## Example output
 
+Follow logs with `journalctl` (`-o cat` prints the raw JSON lines):
+
+```sh
+journalctl -u wirelogd.service -f -o cat
 ```
-# journalctl -t wirelogd -f
-juin 12 15:19:12 hostname wirelogd[15233]: {"level":"info","time":"2022-06-12T11:29:25+02:00","message":"start wirelogd"}
-juin 12 15:19:37 hostname wirelogd[15233]: {"level":"info","peer":{"interface":"wg0","public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","endpoint":"203.0.113.162:57891","allowed_ips":"192.0.2.119"},"state":"active","time":"2022-06-12T11:28:01+02:00"}
+
+```json
+{"time":"2026-12-14T10:00:00Z","level":"INFO","msg":"start wirelogd"}
+{"time":"2026-12-14T10:00:00Z","level":"INFO","msg":"peer active","state":"active","interface":"wg0","public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","endpoint":"203.0.113.162:51820","allowed_ips":["192.0.2.119/32","2001:db8::119/128"],"last_handshake":"2026-12-14T09:59:58Z"}
+{"time":"2026-12-14T10:05:05Z","level":"INFO","msg":"peer inactive","state":"inactive","reason":"timeout","interface":"wg0","public_key":"xr4lhgUWOQHTWf5rYTr2Ia0710xsCNaKAl8PtNTp3TQ=","endpoint":"203.0.113.162:51820","allowed_ips":["192.0.2.119/32","2001:db8::119/128"],"last_handshake":"2026-12-14T09:59:58Z"}
 ```
+
+`endpoint`, `allowed_ips`, and `last_handshake` are omitted when empty or zero
+(for example, `last_handshake` is omitted when `reason` is `"handshake_reset"`).
+
+## Connection-state semantics
+
+- **Startup**: already-active peers (`LastHandshakeTime` within `timeout`) emit
+  an initial `peer active` event.
+- **Routine rekeys**: WireGuard handshakes (~120s while traffic flows) remain
+  silent while the peer stays within `timeout` (default `300s`, polled every
+  `refresh` default `5s`).
+- **Inactive transitions**: emitted when a peer's handshake exceeds `timeout`
+  (`reason: "timeout"`), resets to zero (`reason: "handshake_reset"`), or is
+  absent from 3 consecutive successful snapshots (`reason: "peer_removed"`).
+- **Clock skew & query errors**: timestamps more than `1s` ahead of the
+  observation time are ignored to guard against backward clock jumps; transient
+  WireGuard query errors preserve state and retry on the next tick.
 
 ## Usage
 
 ```
-# wirelogd -h
-Usage of ./build/wirelogd-darwin-arm64:
+Usage of ./wirelogd:
   -config string
-        path to JSON configuration file
+    	path to JSON configuration file
   -debug
-        enable debug logging
+    	enable debug logging
   -log-destination string
-        logging destination, could be "stdout", "syslog" or a file path (default "stdout")
+    	logging destination, could be "stdout", "syslog" or a file path (default "stdout")
   -log-format string
-        logging format, could be "json" or "text" (default "json")
+    	logging format, could be "json" or "text" (default "json")
   -refresh int
-        refresh interval in seconds
+    	refresh interval in seconds (default 5)
   -timeout int
-        wireguard handshake timeout in seconds
+    	wireguard handshake timeout in seconds (default 300)
+  -version
+    	show version
 ```
+
+`-h` (`-help`) and `-version` need no config file, `NLDEBUG` check, log
+destination, or WireGuard permissions (`-version` prints `wirelogd version <version>`).
 
 ## Installation
 
-### Sources
+### Release packages and archives
 
+Release `.deb`, `.rpm`, and `.tar.gz` artifacts target `linux/amd64` and
+`linux/arm64`.
+
+- **`.deb` / `.rpm` packages**: install the binary to `/usr/bin/wirelogd`, the
+  systemd unit to `/usr/lib/systemd/system/wirelogd.service`, the man page to
+  `/usr/share/man/man1/wirelogd.1`, and `/etc/wirelogd/config.json` (marked
+  `config|noreplace` so upgrades preserve user configuration), and create the
+  unprivileged `wirelogd` system account.
+- **`.tar.gz` archives**: bundle `wirelogd`, `README.md`, `LICENSE`,
+  `man/wirelogd.1`, `contrib/config.json`, and `contrib/wirelogd.service`
+  (configured for `/usr/bin/wirelogd` and `/etc/wirelogd/config.json`).
+
+### From source
+
+```sh
+just build
+sudo just install
 ```
-$ git clone <repo-url> <dest-path>
-$ cd <dest-path>
-$ just build
-$ sudo install -Dm755 wirelogd /usr/local/bin/wirelogd
-$ sudo install -Dm644 man/wirelogd.1 /usr/local/share/man/man1/wirelogd.1
-$ sudo install -Dm644 contrib/config.json /usr/local/share/wirelogd/config.json
-$ sudo install -Dm644 contrib/wirelogd.service /usr/local/share/wirelogd/wirelogd.service
-$ sudo sed -i -e 's|/usr|/usr/local|g' /usr/local/share/wirelogd/wirelogd.service
-$ sudo mkdir -p /etc/wirelogd
-$ sudo cp /usr/local/share/wirelogd/config.json /etc/wirelogd
-$ sudo cp /usr/local/share/wirelogd/wirelogd.service /etc/systemd/system/
-$ sudo useradd --home-dir /var/run/wirelogd --shell /usr/sbin/nologin --system --user-group wirelogd
-$ sudo setfacl -m u:wirelogd:rX,g:wirelogd:rX /etc/wireguard
-$ sudo systemctl daemon-reload
-$ sudo systemctl enable --now wirelogd.service
+
+`just install` defaults to `/usr/local` (installing `/usr/local/bin/wirelogd`,
+rewriting `ExecStart` in `/etc/systemd/system/wirelogd.service`, creating the
+`wirelogd` system account if missing, and preserving an existing
+`/etc/wirelogd/config.json`). Pass a positional prefix to install elsewhere, or
+uninstall later (removing installed files while preserving
+`/etc/wirelogd/config.json` and the `wirelogd` account):
+
+```sh
+sudo just install /opt/wirelogd
+sudo just uninstall /opt/wirelogd
 ```
 
 ## Configuration
 
-Wirelogd can take a JSON configuration file via the `-config` command-line flag.
-
-Here is an exemple configuration file, with the default values:
+Sample `/etc/wirelogd/config.json` (`contrib/config.json`) with default values:
 
 ```json
 {
@@ -73,25 +110,45 @@ Here is an exemple configuration file, with the default values:
 }
 ```
 
-Configuration precedence is, by lowest (most easily overridden) to highest
-(overrides all others):
+- `log_destination`: `"stdout"`, `"syslog"`, or a writable file path.
+- `log_format`: `"json"` or `"text"`.
+- `refresh`: polling interval in seconds (minimum `1`).
+- `timeout`: handshake inactivity timeout in seconds (minimum `0`).
 
-- hard-coded defaults
-- configuration file
-- command-line arguments
+Precedence from lowest to highest: hard-coded defaults -> configuration file
+(`-config`) -> explicit CLI flags.
 
-## Development
+## Security & Dependencies
 
-Build, test, and check the project with `just`:
+- **Least-privilege systemd unit**: `wirelogd.service` runs as the dedicated
+  unprivileged `wirelogd` account with only `CAP_NET_ADMIN`
+  (`CapabilityBoundingSet=CAP_NET_ADMIN`, `AmbientCapabilities=CAP_NET_ADMIN`)
+  and systemd sandboxing — it does not require root privileges or access to
+  `/etc/wireguard`.
+- **`NLDEBUG` hazard**: `mdlayher/netlink` dumps raw Netlink kernel replies
+  (which include WireGuard interface private and peer preshared keys) directly
+  to `stderr` if `NLDEBUG` is set. `wirelogd` refuses to start if `NLDEBUG` is
+  non-empty, and `wirelogd.service` sets `UnsetEnvironment=NLDEBUG`.
+- **Toolchain & dependencies**: CI builds and tests with Go `1.27.5` while
+  `go.mod` specifies `go 1.23.0` as the minimum language compatibility floor.
+  The single direct runtime dependency is `golang.zx2c4.com/wireguard/wgctrl`
+  (`github.com/google/go-cmp` is test-only); `wirelogd` never reads private or
+  preshared keys into its snapshots.
+- **Vulnerability scanning**: `just vulncheck` (`govulncheck`) confirms `0`
+  reachable vulnerabilities in `wirelogd` code (uncalled package- or
+  module-level findings in indirect dependencies do not fail symbol-level
+  verification and are tracked separately via routine dependency updates).
 
+## Development & Release
+
+```sh
+just verify           # mod-tidy, deps, fmt-check, vet, lint, build, test, vulncheck
+just release-dry-run  # local GoReleaser snapshot build
+just clean            # remove built wirelogd binary
 ```
-$ just build
-$ just test
-$ just lint
-$ just verify   # full pipeline: CI checks plus module verification
-```
 
-CI (`.github/workflows/ci.yml`) runs these same recipes on pushes to `main`
-and on pull requests; the E2E workflow is manual-only. See
-`docs/agents/verification.md` for the full recipe list, the local and CI
-entry points, and the recipe-to-job mapping.
+CI (`.github/workflows/ci.yml`) runs the verification recipes above, and
+Release (`.github/workflows/release.yml`) runs `just verify`, `goreleaser check`,
+and snapshot/release builds. See
+[docs/agents/verification.md](docs/agents/verification.md) for the full recipe
+list and CI job mapping.

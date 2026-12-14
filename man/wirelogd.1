@@ -1,46 +1,101 @@
 .nh
-.TH "WIRELOGD" "1" "Apr 2023" "" ""
+.TH "WIRELOGD" "1" "December 2026" "wirelogd" "System Administration"
 
 .SH NAME
-.PP
-wirelogd - Wirelogd is a logging daemon for WireGuard.
-
+wirelogd \- WireGuard peer connection logging daemon
 
 .SH SYNOPSIS
-.PP
-\fBwirelogd [flags]\fP
-
+\fBwirelogd\fR [\fIflags\fR]
 
 .SH DESCRIPTION
+\fBwirelogd\fR is a logging daemon for Linux kernel WireGuard interfaces in
+the current network namespace. Because WireGuard is stateless over UDP and does
+not log peer session state, \fBwirelogd\fR polls peer \fILastHandshakeTime\fR
+values via Netlink and emits flat structured log records (\fBjson\fR or
+\fBtext\fR) on \fBactive\fR and \fBinactive\fR transitions.
 .PP
-Wirelogd is a logging daemon for WireGuard.
-
+At startup, peers whose latest handshake is within \fBtimeout\fR emit an
+initial \fBpeer active\fR event. Routine WireGuard rekeys remain silent while
+within \fBtimeout\fR. Peers transition to \fBinactive\fR when the handshake
+exceeds \fBtimeout\fR (\fBreason: "timeout"\fR), resets to zero
+(\fBreason: "handshake_reset"\fR), or is absent from 3 consecutive successful
+snapshots (\fBreason: "peer_removed"\fR). Handshakes more than 1 second ahead
+of observation time are ignored to guard against backward clock jumps, and
+transient query errors preserve state until the next tick.
 
 .SH OPTIONS
-.PP
-\fB-config\fP=""
-	path to JSON configuration file
+.TP
+\fB\-config\fR \fIstring\fR
+Path to JSON configuration file.
+.TP
+\fB\-debug\fR
+Enable debug logging (logs resolved configuration and raw snapshots).
+.TP
+\fB\-log\-destination\fR \fIstring\fR
+Logging destination: \fB"stdout"\fR, \fB"syslog"\fR, or a file path (default \fB"stdout"\fR).
+.TP
+\fB\-log\-format\fR \fIstring\fR
+Logging format: \fB"json"\fR or \fB"text"\fR (default \fB"json"\fR).
+.TP
+\fB\-refresh\fR \fIint\fR
+Refresh interval in seconds, minimum 1 (default \fB5\fR).
+.TP
+\fB\-timeout\fR \fIint\fR
+WireGuard handshake timeout in seconds, minimum 0 (default \fB300\fR).
+.TP
+\fB\-version\fR
+Show version (\fBwirelogd version <version>\fR) and exit without reading
+\fB\-config\fR, checking \fBNLDEBUG\fR, opening a log destination, or querying WireGuard.
+.TP
+\fB\-help\fR, \fB\-h\fR
+Show usage information and exit without reading \fB\-config\fR, checking
+\fBNLDEBUG\fR, opening a log destination, or querying WireGuard.
 
+.SH CONFIGURATION
+When \fB\-config\fR is specified, \fBwirelogd\fR reads a JSON file with any
+subset of the following keys (omitted keys keep their defaults):
 .PP
-\fB-debug\fP[=false]
-	enable debug logging
+.nf
+{
+  "debug": false,
+  "log_destination": "stdout",
+  "log_format": "json",
+  "refresh": 5,
+  "timeout": 300
+}
+.fi
+.PP
+Precedence from lowest to highest is: hard-coded defaults, configuration file
+(\fB\-config\fR), then explicit CLI flags.
 
-.PP
-\fB-log-destination\fP=""
-	logging destination, could be "stdout", "syslog" or a file path (default "stdout")
+.SH SIGNALS
+On \fBSIGINT\fR or \fBSIGTERM\fR, \fBwirelogd\fR stops polling cleanly: any
+in-flight WireGuard query finishes, \fB"stop wirelogd"\fR is logged, and any
+non-stdout log destination (\fBsyslog\fR or file) is closed.
 
-.PP
-\fB-log-format\fP=""
-	logging format, could be "json" or "text" (default "json")
+.SH ENVIRONMENT
+.TP
+\fBNLDEBUG\fR
+Used by \fBmdlayher/netlink\fR to dump raw Netlink kernel replies (which
+include WireGuard interface private keys and peer preshared keys) directly to
+\fBstderr\fR. \fBwirelogd\fR refuses to start if \fBNLDEBUG\fR is non-empty.
 
-.PP
-\fB-help\fP[=false]
-	help for wirelogd
+.SH FILES
+.TP
+\fI/etc/wirelogd/config.json\fR
+Default JSON configuration path used by the systemd unit.
+.TP
+\fI/usr/lib/systemd/system/wirelogd.service\fR
+Packaged systemd service unit (or \fI/etc/systemd/system/wirelogd.service\fR
+when installed from source via \fBjust install\fR).
 
+.SH SYSTEMD
+\fBwirelogd.service\fR runs as the dedicated unprivileged \fBwirelogd\fR user
+and group with only \fBCAP_NET_ADMIN\fR, \fBUnsetEnvironment=NLDEBUG\fR, and
+systemd sandboxing (requiring neither root privileges nor access to
+\fI/etc/wireguard\fR).
+Follow JSON log output with:
 .PP
-\fB-refresh\fP=0
-	refresh interval in seconds
-
-.PP
-\fB-timeout\fP=0
-	wireguard handshake timeout in seconds
+.nf
+journalctl \-u wirelogd.service \-f \-o cat
+.fi

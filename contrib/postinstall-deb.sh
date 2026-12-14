@@ -13,6 +13,7 @@ case "$1" in
       wirelogd
 
     if command -v deb-systemd-helper >/dev/null 2>&1; then
+      deb-systemd-helper unmask wirelogd.service >/dev/null 2>&1 || true
       if [ -z "$2" ]; then
         deb-systemd-helper enable wirelogd.service >/dev/null 2>&1 || true
       else

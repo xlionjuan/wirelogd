@@ -69,13 +69,19 @@ jobs:
             for p in /usr/bin/wirelogd /etc/wirelogd/config.json /usr/lib/systemd/system/wirelogd.service; do
               grep -Fxq "$p" <<<"$deb_files"
             done
-            ! grep -Fq '/usr/local' <<<"$deb_files"
+            if grep -Fq '/usr/local' <<<"$deb_files"; then
+              echo "error: unexpected /usr/local entry in ${base}.deb" >&2
+              exit 1
+            fi
             dpkg-deb --info "${base}.deb" conffiles | grep -Fxq '/etc/wirelogd/config.json'
             rpm_files=$(rpm -qlp "${base}.rpm")
             for p in /usr/bin/wirelogd /etc/wirelogd/config.json /usr/lib/systemd/system/wirelogd.service /usr/lib/sysusers.d/wirelogd.conf; do
               grep -Fxq "$p" <<<"$rpm_files"
             done
-            ! grep -Fq '/usr/local' <<<"$rpm_files"
+            if grep -Fq '/usr/local' <<<"$rpm_files"; then
+              echo "error: unexpected /usr/local entry in ${base}.rpm" >&2
+              exit 1
+            fi
             tar_files=$(tar -tzf "${base}.tar.gz" | sed 's|^\./||')
             for p in wirelogd README.md LICENSE man/wirelogd.1 contrib/config.json contrib/wirelogd.service; do
               grep -Fxq "$p" <<<"$tar_files"

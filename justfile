@@ -102,7 +102,8 @@ install prefix=prefix:
         wirelogd
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
-        systemctl enable --now wirelogd.service
+        systemctl enable wirelogd.service
+        systemctl restart wirelogd.service
     fi
 
 # Uninstall wirelogd, preserving /etc/wirelogd/config.json and the wirelogd account

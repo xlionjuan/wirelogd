@@ -31,7 +31,7 @@
 | `verify` | `mod-tidy deps fmt-check vet lint build test vulncheck` | `release.yml` jobs `snapshot` and `release` |
 | `install` | Install binary, man page, config, systemd unit (`prefix=/usr/local`) | Local host install only |
 | `uninstall` | Remove installed files & unit (keep config and `wirelogd` account) | Local host uninstall only |
-| `release-dry-run` | `goreleaser release --snapshot --clean` | Local equivalent of `release.yml` job `snapshot` |
+| `release-dry-run` | `goreleaser release --snapshot --clean` | Snapshot build step of `release.yml` (which also runs `verify`, `goreleaser check`, and artifact sanity checks) |
 | `format` | `golangci-lint fmt` | Local only (mutating; never in CI or verification) |
 | `clean` | `rm -f wirelogd` | `release.yml` jobs `snapshot` and `release` (after `just verify`) |
 
@@ -50,11 +50,10 @@ checks stay aligned:
 ## Security verification notes
 
 - **`govulncheck` classification**: `just vulncheck` runs `govulncheck` in
-  symbol-level mode (`./...`). Passing requires `0` vulnerabilities affecting
-  `wirelogd` code or imported packages. Any module-level vulnerabilities
-  reported in required indirect dependencies that `wirelogd` does not import or
-  call do not fail symbol-level verification and are handled separately through
-  routine dependency updates.
+  symbol-level mode (`./...`). Verification fails only when a vulnerable symbol
+  is reachable from `wirelogd`; uncalled package- or module-level findings in
+  indirect dependencies do not fail symbol-level verification and are handled
+  separately through routine dependency updates.
 - **`NLDEBUG` hazard**: `mdlayher/netlink` writes raw Netlink responses
   (including WireGuard private and preshared keys) to `stderr` whenever
   `NLDEBUG` is set. `wirelogd` refuses to start if `NLDEBUG` is non-empty, and

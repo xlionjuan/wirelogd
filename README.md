@@ -75,8 +75,7 @@ Release `.deb`, `.rpm`, and `.tar.gz` artifacts target `linux/amd64` and
   unprivileged `wirelogd` system account.
 - **`.tar.gz` archives**: bundle `wirelogd`, `README.md`, `LICENSE`,
   `man/wirelogd.1`, `contrib/config.json`, and `contrib/wirelogd.service`
-  (configured for `/usr/bin/wirelogd`, `/usr/lib/systemd/system/wirelogd.service`,
-  and `/etc/wirelogd/config.json`).
+  (configured for `/usr/bin/wirelogd` and `/etc/wirelogd/config.json`).
 
 ### From source
 
@@ -94,7 +93,7 @@ uninstall later (removing installed files while preserving
 
 ```sh
 sudo just install /opt/wirelogd
-sudo just uninstall
+sudo just uninstall /opt/wirelogd
 ```
 
 ## Configuration
@@ -124,7 +123,8 @@ Precedence from lowest to highest: hard-coded defaults -> configuration file
 - **Least-privilege systemd unit**: `wirelogd.service` runs as the dedicated
   unprivileged `wirelogd` account with only `CAP_NET_ADMIN`
   (`CapabilityBoundingSet=CAP_NET_ADMIN`, `AmbientCapabilities=CAP_NET_ADMIN`)
-  and systemd sandboxing — no root user and no `/etc/wireguard` access.
+  and systemd sandboxing — it does not require root privileges or access to
+  `/etc/wireguard`.
 - **`NLDEBUG` hazard**: `mdlayher/netlink` dumps raw Netlink kernel replies
   (which include WireGuard interface private and peer preshared keys) directly
   to `stderr` if `NLDEBUG` is set. `wirelogd` refuses to start if `NLDEBUG` is
@@ -135,9 +135,9 @@ Precedence from lowest to highest: hard-coded defaults -> configuration file
   (`github.com/google/go-cmp` is test-only); `wirelogd` never reads private or
   preshared keys into its snapshots.
 - **Vulnerability scanning**: `just vulncheck` (`govulncheck`) confirms `0`
-  reachable vulnerabilities in `wirelogd` code or imported packages (transitive
-  module-level findings that are not imported or reachable are tracked
-  separately via routine dependency updates).
+  reachable vulnerabilities in `wirelogd` code (uncalled package- or
+  module-level findings in indirect dependencies do not fail symbol-level
+  verification and are tracked separately via routine dependency updates).
 
 ## Development & Release
 
@@ -147,7 +147,8 @@ just release-dry-run  # local GoReleaser snapshot build
 just clean            # remove built wirelogd binary
 ```
 
-CI (`.github/workflows/ci.yml`) and Release (`.github/workflows/release.yml`) run
-these same `just` recipes. See
+CI (`.github/workflows/ci.yml`) runs the verification recipes above, and
+Release (`.github/workflows/release.yml`) runs `just verify`, `goreleaser check`,
+and snapshot/release builds. See
 [docs/agents/verification.md](docs/agents/verification.md) for the full recipe
 list and CI job mapping.

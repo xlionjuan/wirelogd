@@ -92,7 +92,8 @@ when installed from source via \fBjust install\fR).
 .SH SYSTEMD
 \fBwirelogd.service\fR runs as the dedicated unprivileged \fBwirelogd\fR user
 and group with only \fBCAP_NET_ADMIN\fR, \fBUnsetEnvironment=NLDEBUG\fR, and
-systemd sandboxing (no root privileges and no \fI/etc/wireguard\fR access).
+systemd sandboxing (requiring neither root privileges nor access to
+\fI/etc/wireguard\fR).
 Follow JSON log output with:
 .PP
 .nf

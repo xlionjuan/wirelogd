@@ -133,7 +133,10 @@ Precedence from lowest to highest: hard-coded defaults -> configuration file
   `go.mod` specifies `go 1.23.0` as the minimum language compatibility floor.
   The single direct runtime dependency is `golang.zx2c4.com/wireguard/wgctrl`
   (`github.com/google/go-cmp` is test-only); `wirelogd` never reads private or
-  preshared keys into its snapshots.
+  preshared keys into its snapshots. Note that `wgctrl-go`'s Linux client
+  probes both kernel Netlink and `/var/run/wireguard/*.sock` userspace sockets,
+  so an unreadable or unresponsive userspace socket on the same host can cause
+  queries to fail.
 - **Vulnerability scanning**: `just vulncheck` (`govulncheck`) confirms `0`
   reachable vulnerabilities in `wirelogd` code (uncalled package- or
   module-level findings in indirect dependencies do not fail symbol-level

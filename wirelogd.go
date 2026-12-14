@@ -220,7 +220,7 @@ func openLogger(cfg wirelogdConfig) (*slog.Logger, io.Closer, error) {
 		logWriter = w
 		logClose = w
 	default:
-		f, err := os.OpenFile(cfg.LogDestination, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(cfg.LogDestination, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o640)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open log file %q: %w", cfg.LogDestination, err)
 		}

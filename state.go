@@ -106,7 +106,6 @@ func (t *activityTracker) processSnapshot(s peerSnapshot) []peerEvent {
 
 		hasHandshake := !obs.Handshake.IsZero()
 		if hasHandshake && obs.Handshake.After(s.ObservedAt.Add(futureSkewTolerance)) {
-			st.lastPeer = obs
 			continue
 		}
 		withinTimeout := hasHandshake && s.ObservedAt.Sub(obs.Handshake) <= t.timeout

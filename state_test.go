@@ -252,6 +252,28 @@ func TestActivityTracker(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:       "ignored future handshake does not overwrite lastPeer on peer_removed",
+			checkPeers: true,
+			wantPeers:  0,
+			steps: []step{
+				{
+					at:    t0,
+					peers: []peerObservation{obs(ifaceMain, keyA, t0)},
+					want:  []peerEvent{ev(obs(ifaceMain, keyA, t0), stateActive, "")},
+				},
+				{
+					at:    t0.Add(5 * time.Second),
+					peers: []peerObservation{obs(ifaceMain, keyA, t0.Add(time.Hour))},
+				},
+				{at: t0.Add(10 * time.Second)},
+				{at: t0.Add(15 * time.Second)},
+				{
+					at:   t0.Add(20 * time.Second),
+					want: []peerEvent{ev(obs(ifaceMain, keyA, t0), stateInactive, reasonPeerRemoved)},
+				},
+			},
+		},
 	}
 
 	for _, tc := range cases {

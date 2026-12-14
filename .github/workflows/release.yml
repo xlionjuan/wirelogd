@@ -73,7 +73,8 @@ jobs:
               echo "error: unexpected /usr/local entry in ${base}.deb" >&2
               exit 1
             fi
-            dpkg-deb --info "${base}.deb" conffiles | grep -Fxq '/etc/wirelogd/config.json'
+            conffiles=$(dpkg-deb --info "${base}.deb" conffiles)
+            grep -Fxq '/etc/wirelogd/config.json' <<<"$conffiles"
             rpm_files=$(rpm -qlp "${base}.rpm")
             for p in /usr/bin/wirelogd /etc/wirelogd/config.json /usr/lib/systemd/system/wirelogd.service /usr/lib/sysusers.d/wirelogd.conf; do
               grep -Fxq "$p" <<<"$rpm_files"

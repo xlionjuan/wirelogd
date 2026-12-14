@@ -23,6 +23,11 @@ const (
 // may be absent from before it is considered removed and pruned from memory.
 const defaultPruneAfter = 3
 
+// futureSkewTolerance tolerates minor sub-second clock jitter between kernel
+// handshake stamping and snapshot observation while ignoring implausibly
+// future handshakes caused by backward system clock adjustments.
+const futureSkewTolerance = time.Second
+
 // peerObservation is one peer as seen in a single successful snapshot.
 // The json tags shape the debug snapshot output.
 type peerObservation struct {
@@ -100,6 +105,10 @@ func (t *activityTracker) processSnapshot(s peerSnapshot) []peerEvent {
 		st.absences = 0
 
 		hasHandshake := !obs.Handshake.IsZero()
+		if hasHandshake && obs.Handshake.After(s.ObservedAt.Add(futureSkewTolerance)) {
+			st.lastPeer = obs
+			continue
+		}
 		withinTimeout := hasHandshake && s.ObservedAt.Sub(obs.Handshake) <= t.timeout
 
 		switch {

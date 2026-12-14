@@ -228,6 +228,30 @@ func TestActivityTracker(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "implausibly future handshakes do not trigger transitions while sub-second skew activates",
+			steps: []step{
+				{
+					at:    t0,
+					peers: []peerObservation{obs(ifaceMain, keyA, t0.Add(2*time.Second)), obs(ifaceMain, keyB, t0)},
+					want:  []peerEvent{ev(obs(ifaceMain, keyB, t0), stateActive, "")},
+				},
+				{
+					at:    t0.Add(5 * time.Second),
+					peers: []peerObservation{obs(ifaceMain, keyA, t0.Add(6*time.Second+500*time.Millisecond)), obs(ifaceMain, keyB, t0.Add(7*time.Second))},
+				},
+				{
+					at:    t0.Add(10 * time.Second),
+					peers: []peerObservation{obs(ifaceMain, keyA, t0.Add(10*time.Second+500*time.Millisecond)), obs(ifaceMain, keyB, t0)},
+					want:  []peerEvent{ev(obs(ifaceMain, keyA, t0.Add(10*time.Second+500*time.Millisecond)), stateActive, "")},
+				},
+				{
+					at:    t0.Add(301 * time.Second),
+					peers: []peerObservation{obs(ifaceMain, keyA, t0.Add(10*time.Second+500*time.Millisecond)), obs(ifaceMain, keyB, t0)},
+					want:  []peerEvent{ev(obs(ifaceMain, keyB, t0), stateInactive, reasonTimeout)},
+				},
+			},
+		},
 	}
 
 	for _, tc := range cases {

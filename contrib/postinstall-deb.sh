@@ -2,17 +2,33 @@
 set -e
 
 case "$1" in
-configure)
-  systemctl daemon-reload
-  if [ -z "$2" ]; then
-    if ! getent passwd wirelogd >>/dev/null 2>&1; then
-      useradd --home-dir /var/run/wirelogd --shell /usr/sbin/nologin --system --user-group wirelogd
-      if command -v setfacl >>/dev/null 2>&1; then
-        setfacl -m u:wirelogd:rX,g:wirelogd:rX /etc/wireguard
+  configure)
+    getent group wirelogd >/dev/null || groupadd --system wirelogd
+    getent passwd wirelogd >/dev/null || useradd \
+      --system \
+      --gid wirelogd \
+      --home-dir /run/wirelogd \
+      --no-create-home \
+      --shell /usr/sbin/nologin \
+      wirelogd
+
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+      if [ -z "$2" ]; then
+        deb-systemd-helper enable wirelogd.service >/dev/null 2>&1 || true
+      else
+        deb-systemd-helper update-state wirelogd.service >/dev/null 2>&1 || true
       fi
     fi
-    systemctl enable --now wirelogd.service
-  fi
-  ;;
-*) ;;
+
+    if [ -d /run/systemd/system ]; then
+      systemctl --system daemon-reload >/dev/null 2>&1 || true
+      if command -v deb-systemd-invoke >/dev/null 2>&1; then
+        if [ -z "$2" ]; then
+          deb-systemd-invoke start wirelogd.service >/dev/null 2>&1 || true
+        else
+          deb-systemd-invoke try-restart wirelogd.service >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+    ;;
 esac

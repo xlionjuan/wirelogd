@@ -4,30 +4,95 @@ version: 2
 builds:
   - env:
       - "CGO_ENABLED=0"
+    flags:
+      - "-trimpath"
+    ldflags:
+      - "-s -w -X main.version={{ .Version }}"
+    mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - "linux"
     goarch:
       - "amd64"
       - "arm64"
 
+archives:
+  - name_template: "wirelogd_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - "tar.gz"
+    builds_info:
+      owner: root
+      group: root
+      mtime: "{{ .CommitDate }}"
+    files:
+      - src: "README.md"
+        info: &archive_file_info
+          owner: root
+          group: root
+          mode: 0644
+          mtime: "{{ .CommitDate }}"
+      - src: "LICENSE"
+        info: *archive_file_info
+      - src: "man/wirelogd.1"
+        info: *archive_file_info
+      - src: "contrib/config.json"
+        info: *archive_file_info
+      - src: "contrib/wirelogd.service"
+        info: *archive_file_info
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: "sha256"
+
 nfpms:
   - package_name: "wirelogd"
-    homepage: "https://git.sr.ht/~nka/wirelogd"
-    description: "Wirelogd is a logging daemon for WireGuard."
-    maintainer: "Nicolas Karolak <nicolas@karolak.fr>"
+    file_name_template: "wirelogd_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    homepage: "https://github.com/xlionjuan/wirelogd"
+    description: "WireGuard peer connection logging daemon."
+    maintainer: "XLion <xlion@xlion.tw>"
     license: "GPLv3"
+    bindir: "/usr/bin"
+    mtime: "{{ .CommitDate }}"
     formats:
       - "deb"
-    recommends:
-      - "acl"
+      - "rpm"
+    rpm:
+      buildhost: "wirelogd"
     contents:
       - src: "contrib/wirelogd.service"
-        dst: "/lib/systemd/system/wirelogd.service"
+        dst: "/usr/lib/systemd/system/wirelogd.service"
+        file_info: &content_info
+          owner: root
+          group: root
+          mode: 0644
+          mtime: "{{ .CommitDate }}"
       - src: "contrib/config.json"
         dst: "/etc/wirelogd/config.json"
+        type: "config|noreplace"
+        file_info: *content_info
+      - src: "contrib/wirelogd-rpm-sysusers.conf"
+        dst: "/usr/lib/sysusers.d/wirelogd.conf"
+        packager: "rpm"
+        file_info: *content_info
       - src: "man/wirelogd.1"
         dst: "/usr/share/man/man1/wirelogd.1"
+        file_info: *content_info
       - src: "LICENSE"
         dst: "/usr/share/licenses/wirelogd/LICENSE"
-    scripts:
-      postinstall: "contrib/postinstall-deb.sh"
+        file_info: *content_info
+    overrides:
+      deb:
+        dependencies:
+          - "passwd"
+          - "init-system-helpers"
+        scripts:
+          postinstall: "contrib/postinstall-deb.sh"
+          preremove: "contrib/preremove-deb.sh"
+          postremove: "contrib/postremove-deb.sh"
+      rpm:
+        dependencies:
+          - "systemd-sysusers"
+          - "/usr/bin/getent"
+        scripts:
+          postinstall: "contrib/postinstall-rpm.sh"
+          preremove: "contrib/preremove-rpm.sh"
+          postremove: "contrib/postremove-rpm.sh"

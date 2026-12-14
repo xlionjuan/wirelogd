@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    name: Snapshot
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: true
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
+        with:
+          version: v2.15.0
+          install-only: true
+
+      - name: Install just
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        with:
+          tool: just@1.59.0
+          fallback: none
+
+      - name: Install GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de
+        with:
+          version: v2.20.3
+          install-only: true
+
+      - name: Install rpm
+        run: sudo apt-get update && sudo apt-get install -y rpm
+
+      - name: Verify
+        run: just verify && just clean
+
+      - name: Build snapshot
+        run: |
+          goreleaser check
+          goreleaser release --snapshot --clean
+
+      - name: Sanity-check artifacts
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c checksums.txt)
+          ver=$(jq -r '.version' dist/metadata.json)
+          for arch in amd64 arm64; do
+            base="dist/wirelogd_${ver}_linux_${arch}"
+            for ext in tar.gz deb rpm; do
+              test -f "${base}.${ext}"
+            done
+            deb_files=$(dpkg-deb -c "${base}.deb" | awk '{print $6}' | sed 's|^\./|/|')
+            for p in /usr/bin/wirelogd /etc/wirelogd/config.json /usr/lib/systemd/system/wirelogd.service; do
+              grep -Fxq "$p" <<<"$deb_files"
+            done
+            ! grep -Fq '/usr/local' <<<"$deb_files"
+            dpkg-deb --info "${base}.deb" conffiles | grep -Fxq '/etc/wirelogd/config.json'
+            rpm_files=$(rpm -qlp "${base}.rpm")
+            for p in /usr/bin/wirelogd /etc/wirelogd/config.json /usr/lib/systemd/system/wirelogd.service /usr/lib/sysusers.d/wirelogd.conf; do
+              grep -Fxq "$p" <<<"$rpm_files"
+            done
+            ! grep -Fq '/usr/local' <<<"$rpm_files"
+            tar_files=$(tar -tzf "${base}.tar.gz" | sed 's|^\./||')
+            for p in wirelogd README.md LICENSE man/wirelogd.1 contrib/config.json contrib/wirelogd.service; do
+              grep -Fxq "$p" <<<"$tar_files"
+            done
+          done
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf "dist/wirelogd_${ver}_linux_amd64.tar.gz" -C "$tmp"
+          "$tmp/wirelogd" -version
+
+  release:
+    name: Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if ! [[ "$TAG_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "error: release tag '$TAG_NAME' must match vX.Y.Z" >&2
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: true
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
+        with:
+          version: v2.15.0
+          install-only: true
+
+      - name: Install just
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        with:
+          tool: just@1.59.0
+          fallback: none
+
+      - name: Install GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de
+        with:
+          version: v2.20.3
+          install-only: true
+
+      - name: Verify
+        run: just verify && just clean
+
+      - name: Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: goreleaser release --clean

@@ -14,29 +14,49 @@
 - If `golangci-lint` is unavailable, run `go vet ./...` as the fallback
   static check, skip `lint` and `fmt-check`, and state in the PR body that
   the linter itself could not be run.
-- Do not treat E2E as a pre-completion requirement. `just test-e2e` needs a
-  privileged WireGuard environment; it is dispatched manually through the
-  `E2E` workflow and currently has no tagged tests. The real-environment
-  setup is tracked in #27.
 
 ## Recipes and CI entry points
 
-| Recipe | Command | CI entry point |
-|--------|---------|----------------|
-| `build` | `go build` with `-ldflags` version injection | `ci.yml` job `build` |
-| `test` | `go test -race -shuffle=on ./...` | `ci.yml` job `test` |
-| `lint` | `golangci-lint run --timeout 5m` | `ci.yml` job `lint` |
-| `fmt-check` | `golangci-lint fmt --diff` | `ci.yml` job `lint` |
-| `vulncheck` | `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` | `ci.yml` job `vulncheck` |
-| `test-e2e` | `go test -race -tags=e2e -count=1 ./...` | `e2e.yml`, manual dispatch only |
-| `vet` | `go vet ./...` | `just verify`; in CI the `govet` linter inside `lint` covers it |
+| Recipe | Command | CI / Release entry point |
+|--------|---------|--------------------------|
+| `default` | `just test` | Local default |
+| `build` | `go build -ldflags` version injection | `ci.yml` job `build`, `release.yml` (via `just verify`) |
+| `test` | `go test -race -shuffle=on ./...` | `ci.yml` job `test`, `release.yml` (via `just verify`) |
+| `lint` | `golangci-lint run --timeout 5m` | `ci.yml` job `lint`, `release.yml` (via `just verify`) |
+| `fmt-check` | `golangci-lint fmt --diff` | `ci.yml` job `lint`, `release.yml` (via `just verify`) |
+| `vulncheck` | `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` | `ci.yml` job `vulncheck`, `release.yml` (via `just verify`) |
+| `vet` | `go vet ./...` | `just verify`; in CI `govet` inside `lint` covers it |
 | `deps` | `go mod download` + `go mod verify` | `just verify` |
 | `mod-tidy` | `go mod tidy -diff` | `just verify` |
+| `verify` | `mod-tidy deps fmt-check vet lint build test vulncheck` | `release.yml` jobs `snapshot` and `release` |
+| `install` | Install binary, man page, config, systemd unit (`prefix=/usr/local`) | Local host install only |
+| `uninstall` | Remove installed files & unit (keep config and `wirelogd` account) | Local host uninstall only |
+| `release-dry-run` | `goreleaser release --snapshot --clean` | Local equivalent of `release.yml` job `snapshot` |
+| `format` | `golangci-lint fmt` | Local only (mutating; never in CI or verification) |
+| `clean` | `rm -f wirelogd` | `release.yml` jobs `snapshot` and `release` (after `just verify`) |
 
-CI calls the `just` recipes directly, so local and CI checks are the same
-commands and cannot drift apart. `ci.yml` runs on pushes to `main` and on
-pull requests; `e2e.yml` runs only on `workflow_dispatch` and is the
-separate entry point for privileged integration tests.
+CI and Release workflows call the `just` recipes directly, so local and remote
+checks stay aligned:
 
-`format` is the mutating counterpart of `fmt-check` (run it locally, never
-in verification), and `clean` removes the built binary.
+- `.github/workflows/ci.yml` runs `lint`, `build`, `test`, and `vulncheck` on
+  pushes to `main` and on pull requests (ignoring `**.md` changes), using Go
+  `1.27.5`.
+- `.github/workflows/release.yml` uses Go `1.27.5` and GoReleaser `v2.20.3`:
+  `snapshot` runs on pull requests and pushes to `main` (`just verify && just clean`,
+  `goreleaser check`, `goreleaser release --snapshot --clean`, and `.deb`/`.rpm`/`.tar.gz`
+  sanity checks); `release` runs on `v*` tags (validating `vX.Y.Z`, running
+  `just verify && just clean`, and publishing via `goreleaser release --clean`).
+
+## Security verification notes
+
+- **`govulncheck` classification**: `just vulncheck` runs `govulncheck` in
+  symbol-level mode (`./...`). Passing requires `0` vulnerabilities affecting
+  `wirelogd` code or imported packages. Any module-level vulnerabilities
+  reported in required indirect dependencies that `wirelogd` does not import or
+  call do not fail symbol-level verification and are handled separately through
+  routine dependency updates.
+- **`NLDEBUG` hazard**: `mdlayher/netlink` writes raw Netlink responses
+  (including WireGuard private and preshared keys) to `stderr` whenever
+  `NLDEBUG` is set. `wirelogd` refuses to start if `NLDEBUG` is non-empty, and
+  `contrib/wirelogd.service` sets `UnsetEnvironment=NLDEBUG`. Never set `NLDEBUG`
+  when running or verifying `wirelogd` against real interfaces.

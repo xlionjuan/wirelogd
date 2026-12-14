@@ -1,15 +1,26 @@
 [Unit]
-Description=WireGuard Logging
+Description=WireGuard peer connection logging daemon
+Documentation=man:wirelogd(1)
 After=network.target
 
 [Service]
 Type=simple
 User=wirelogd
 Group=wirelogd
-CapabilityBoundingSet=CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_ADMIN
 ExecStart=/usr/bin/wirelogd -config /etc/wirelogd/config.json
 Restart=on-failure
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+UnsetEnvironment=NLDEBUG
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
 
 [Install]
 WantedBy=multi-user.target
